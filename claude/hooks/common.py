@@ -94,7 +94,8 @@ def kit_cmd(rel, interpreter=None):
 
 
 def config(reload=False):
-    """DEFAULTS merged with LOCAL/config.json (one level deep for dict values). Never raises."""
+    """DEFAULTS merged with LOCAL/config.json (one level deep for dict values). A list-valued key given as one string
+    becomes a one-item list (protected_dirs: "exports" is ["exports"]). Never raises."""
     global _CONFIG
     if _CONFIG is not None and not reload:
         return _CONFIG
@@ -107,6 +108,8 @@ def config(reload=False):
     for key, value in (mine.items() if isinstance(mine, dict) else []):
         if key.startswith('_'):
             continue
+        if isinstance(DEFAULTS.get(key), list) and isinstance(value, str):
+            value = [value]  # one string is a one-item list for every reader, never a run of characters
         if key == 'protected_dirs' and isinstance(value, list):
             # A malformed sibling must not erase paths the user explicitly protected.
             value = [entry for entry in value if isinstance(entry, str) and entry.strip()]
@@ -125,7 +128,8 @@ def config(reload=False):
 
 
 def _fits(key, value):
-    """Known config keys keep their default on a type error; list-valued guard settings also accept one string."""
+    """Known config keys keep their default on a type error. List-valued settings given as one string reach this as a
+    one-item list (config() wraps them first)."""
     if key == 'protected_supabase':
         return isinstance(value, dict) or _fits_default([], value)
     return _fits_default(DEFAULTS[key], value)

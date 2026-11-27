@@ -209,7 +209,7 @@ Hooks capture corrections in both tools without being asked. `/learn review` min
 
 ## Config reference
 
-`local/config.json` is yours. Keys that start with `_` are ignored. Hooks read the file on every run. Keys that shape generated files (`protected_dirs` deny rules, `permission_mode`, `auto_mode_environment`, `codex`) take effect after `bash install.sh --sync`.
+`local/config.json` is yours. Keys that start with `_` are ignored. Hooks read the file on every run. A list-valued key given as one string is a one-item list (`"protected_dirs": "client-exports"` is `["client-exports"]`) for every hook and for the generated deny rules. Keys that shape generated files (`protected_dirs` deny rules, `permission_mode`, `auto_mode_environment`, `codex`) take effect after `bash install.sh --sync`.
 
 | Key | Default | Meaning |
 |---|---|---|
