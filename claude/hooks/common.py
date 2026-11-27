@@ -2,6 +2,8 @@
 
 Paths: CORE is the kit (shared code), LOCAL holds everything personal (rulebook, config, learning loop data).
 """
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -302,7 +304,7 @@ def read(path):
 REDACTED = '[REDACTED]'
 # Match the complete literal after a credential name, including dots and quoted whitespace.
 NAMED_SECRET = re.compile(
-    r"""(?P<prefix>\b(?P<name>(?:[\w.-]{1,64}[_-]|[a-zA-Z]{1,32}(?=[A-Z])|(?i:api|access|refresh|client|private|db))?(?i:token|secret|password|passwd|key))\b["']?[ \t]*[:=][ \t\r\n]*)"""
+    r"""(?P<prefix>\b(?P<name>(?:[\w.-]{1,64}[_-]|[a-zA-Z]{1,32}(?=[A-Z])|(?i:api|access|refresh|client|private|db))?(?i:token|secret|password|passwd|passphrase|pwd|auth|credentials?|key))\b["']?[ \t]*[:=][ \t\r\n]*)"""
     r"""(?:(?P<ticks>`{1,16})(?P<code>[\s\S]*?)(?:(?<!`)(?P=ticks)(?!`)|$)|"(?P<double>(?:\\.|[^"\\])*)(?:"|$)|'(?P<single>(?:\\.|[^'\\])*)(?:'|$)|(?P<bare>(?:\\[\s\S]|[^\s`\\]|\\$)+))""")
 # Standalone credential shapes which need no assignment name.
 SECRET_PATTERNS = [
@@ -316,7 +318,43 @@ SECRET_PATTERNS = [
     (re.compile(r'(?<![A-Za-z0-9])xox[a-zA-Z]-[A-Za-z0-9-]{10,}'), REDACTED),
     (re.compile(r'\bbearer\s+[A-Za-z0-9._~+/=-]{20,}', re.I), 'Bearer ' + REDACTED),
     (re.compile(r'(?<=://)[^/\s:@]+:[^/\s@]+(?=@)'), REDACTED),
+    # token shapes by their documented prefixes: a JWT (header.payload.signature), Stripe secret, restricted and
+    # webhook keys, GitLab tokens, npm tokens, Google API keys, OAuth access tokens and client secrets, Telegram bot
+    # tokens, Slack app tokens
+    (re.compile(r'(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.ey[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*'), REDACTED),
+    (re.compile(r'(?<![A-Za-z0-9])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}'), REDACTED),
+    (re.compile(r'(?<![A-Za-z0-9])whsec_[A-Za-z0-9+/=]{20,}'), REDACTED),
+    (re.compile(r'(?<![A-Za-z0-9])gl(?:pat|dt|rt|ptt|soat|cbt|oas|ft|imt|agent|wt|ffct)-[A-Za-z0-9_-]{20,}'), REDACTED),
+    (re.compile(r'(?<![A-Za-z0-9])npm_[A-Za-z0-9]{36,}'), REDACTED),
+    (re.compile(r'(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}'), REDACTED),
+    (re.compile(r'(?<![A-Za-z0-9])(?:ya29\.|GOCSPX-)[0-9A-Za-z_-]{20,}'), REDACTED),
+    (re.compile(r'(?:(?<=/bot)|(?<![A-Za-z0-9:]))\d{6,12}:AA[A-Za-z0-9_-]{30,}'), REDACTED),  # also in .../bot<token>/
+    (re.compile(r'(?<![A-Za-z0-9])xapp-\d-[A-Za-z0-9-]{10,}'), REDACTED),
+    # webhook URLs carry their secret in the path
+    (re.compile(r'(?i)(https?://hooks\.slack\.com/(?:services|workflows|triggers)/)[A-Za-z0-9/_-]+'), r'\1' + REDACTED),
+    (re.compile(r'(?i)(https?://(?:[\w-]+\.)?discord(?:app)?\.com/api/webhooks/)[0-9]+/[A-Za-z0-9_-]+'),
+     r'\1' + REDACTED),
 ]
+# Credentials in a command line or a header, whose value follows a flag, a space or a scheme rather than '=' or ':'.
+# The first group is kept, the last is replaced.
+_VALUE = r"""("[^"\n]*"|'[^'\n]*'|[^\s"'`;|&<>]+)"""
+SECRET_ARGS = [
+    # a credential flag and its value after a space: --password X, --api-key X, --token X, --client-secret X
+    re.compile(r'(?<![\w-])(--(?:[A-Za-z0-9]+[-_])*(?i:password|passwd|passphrase|pwd|pass|token|secret|api[-_]?key|'
+               r'auth|credentials?)\s+)(?!-)' + _VALUE),
+    # MySQL and MariaDB clients: -p<password>, attached
+    re.compile(r'(\b(?:mysql[\w-]*|mariadb[\w-]*)\b[^\n;|&]*?\s-p)(?=\S)' + _VALUE),
+    # sshpass -p <password>; openssl -passin/-passout pass:<password>
+    re.compile(r'(\bsshpass\b[^\n;|&]*?\s-p\s*)' + _VALUE),
+    re.compile(r'(?i)(-pass(?:in|out)\s+pass:)' + _VALUE),
+    # curl -u user:password (also -U, --user, --proxy-user; attached or after = or a space): the password part
+    re.compile(r"""(\bcurl\b[^\n;|&]*?\s(?:-u|-U|--user|--proxy-user)(?:\s+|=)?["']?[^\s:"']*:)([^\s"']+)"""),
+    # an Authorization header, whatever its scheme: Basic, Digest, Token, ... (Bearer is a shape above as well)
+    re.compile(r"""(?i)(\b(?:proxy-)?authorization["']?\s*[:=]\s*["']?(?:[a-z][\w-]*\s+)?)([^\s"',;]{6,})"""),
+]
+# Basic credentials anywhere: base64 of user:password
+BASIC_TOKEN = re.compile(r'(?i)(\bbasic\s+)([A-Za-z0-9+/]{8,}={0,2})(?![A-Za-z0-9+/=])')
+NOT_SECRET_VALUES = ('true', 'false', 'null', 'none', 'yes', 'no', 'required', 'optional')
 
 
 def redact(text):
@@ -335,12 +373,42 @@ def redact(text):
                 return match[0]
             if name == 'key' and re.fullmatch(r"(?:[\w.-]+/)+[\w.-]+\.(?:py|tsx?|jsx?)", value.rstrip('.')):
                 return match[0]
+            if value.lower().rstrip('.,;') in NOT_SECRET_VALUES:
+                return match[0]
+            if name.endswith('pwd') and value[:1] in ('/', '~', '$', '.'):
+                return match[0]  # PWD=/some/folder is the working folder
         total += 1
         start, end = match.span(group)
         return match[0][:start - match.start()] + REDACTED + match[0][end - match.start():]
+
+    def arg(match):
+        nonlocal total
+        value = match.group(match.lastindex).strip('"\'')
+        if value in ('', REDACTED) or value.lower() in NOT_SECRET_VALUES:
+            return match[0]
+        total += 1
+        return match.group(1) + REDACTED
+
+    def basic(match):
+        nonlocal total
+        try:
+            decoded = base64.b64decode(match.group(2) + '=' * (-len(match.group(2)) % 4), validate=True)
+        except (ValueError, binascii.Error):
+            return match[0]
+        try:
+            pair = decoded.decode('utf-8')
+        except UnicodeDecodeError:
+            return match[0]
+        if ':' not in pair or not pair.isprintable():  # user:password, not a word that happens to decode
+            return match[0]
+        total += 1
+        return match.group(1) + REDACTED
     for pattern, replacement in SECRET_PATTERNS:
         text, n = pattern.subn(replacement, text)
         total += n
+    for pattern in SECRET_ARGS:
+        text = pattern.sub(arg, text)
+    text = BASIC_TOKEN.sub(basic, text)
     text = NAMED_SECRET.sub(named, text)
     return text, total
 
