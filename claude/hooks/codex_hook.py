@@ -3,9 +3,11 @@
 
   codex_hook.py pre-bash        PreToolUse Bash -> guard.py (deny with the alternative; a lone rm -r becomes trash.py),
                                 as tool codex for the .agent-lane check
-  codex_hook.py pre-patch       PreToolUse apply_patch: every path it adds, updates, deletes or moves (source and
-                                destination) against config protected_dirs, then budget.py's check for each file it
-                                writes, in this one process (no subprocess per file)
+  codex_hook.py pre-patch       PreToolUse apply_patch, read with Codex's own grammar: every path it adds, updates,
+                                deletes or moves (source and destination), and every path a header-like line names,
+                                against config protected_dirs, then budget.py's check for each file it writes, in this
+                                one process (no subprocess per file). A patch it cannot read, or one naming no file,
+                                is denied
   codex_hook.py stop            Stop -> stop_steps.py, with Codex update_plan calls read as the task list; does nothing
                                 when config stop_hook is false
   codex_hook.py session-start   SessionStart -> session_start.py (plain stdout becomes developer context)
@@ -30,8 +32,22 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import common  # noqa: E402
 
-FILE_OP = re.compile(r'^\*\*\* (Add|Update|Delete) File: (.+)$')
-MOVE_TO = re.compile(r'^\*\*\* Move to: (.+)$')
+# Codex's apply_patch grammar, measured offline on codex-cli 0.154.0 (tests/test_patch_grammar.py lists each form):
+# the patch is trimmed and split on \n (a \r before it dropped); its first and last lines, trimmed, are the Begin and
+# End markers (a <<EOF, <<'EOF' or <<"EOF" heredoc around them is accepted). A hunk header is a line that, with
+# leading and trailing whitespace trimmed (Rust's char::is_whitespace, so no-break and other Unicode spaces too),
+# starts with one of the exact, case-sensitive markers below; the path is the rest of that line as it stands, a
+# leading space included. Move to: must start its line, right after the Update File header. An Add File hunk takes
+# the +lines that follow; an Update File hunk takes @@ chunks until a line that starts with ***.
+BEGIN_PATCH, END_PATCH = '*** Begin Patch', '*** End Patch'
+ADD_FILE, DELETE_FILE, UPDATE_FILE, MOVE_TO = '*** Add File: ', '*** Delete File: ', '*** Update File: ', '*** Move to: '
+END_OF_FILE = '*** End of File'
+HEREDOC_OPENERS = ('<<EOF', "<<'EOF'", '<<"EOF"')
+RUST_WS = ('\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a'
+           '\u2028\u2029\u202f\u205f\u3000')
+# Any line that could be meant as a header, in any case and spacing: its paths are checked against protected_dirs too,
+# so a form this parser and Codex read differently can only cost a deny, never let a protected write through.
+HEADER_LIKE = re.compile(r'^\*+\s*(?:(?:add|update|delete)\s*file|move\s*to)\s*:(.*)$', re.I | re.S)
 
 
 GUARDED = ('pre-bash', 'pre-patch')  # fail closed; every other mode is advisory and fails open
@@ -51,29 +67,117 @@ def run(script, payload, extra_env=None, guard=False):
     return out.stdout.strip()
 
 
+class PatchError(ValueError):
+    """The patch is not in a form Codex's apply_patch accepts."""
+
+
+def _trim(text):
+    return text.strip(RUST_WS)
+
+
+def patch_body(patch):
+    """The lines between the Begin and End markers, as Codex splits them; PatchError when the markers are missing."""
+    lines = [line[:-1] if line.endswith('\r') else line for line in _trim(patch).split('\n')]
+    if len(lines) >= 4 and lines[0] in HEREDOC_OPENERS and _trim(lines[-1]).endswith('EOF'):
+        lines = lines[1:-1]
+    if len(lines) < 2 or _trim(lines[0]) != BEGIN_PATCH or _trim(lines[-1]) != END_PATCH:
+        raise PatchError('the patch does not start with %r and end with %r' % (BEGIN_PATCH, END_PATCH))
+    return lines[1:-1]
+
+
+def _update_chunk(lines, first):
+    """(chunk, lines used) for one @@ chunk of an Update File hunk; a chunk is a list of (' '|'-'|'+', text)."""
+    head = _trim(lines[0])
+    if head == '@@' or lines[0].startswith('@@ '):
+        start = 1
+    elif first:
+        start = 0  # the first chunk may leave out its @@ line
+    else:
+        raise PatchError('an update chunk must start with @@, not %r' % lines[0][:80])
+    chunk, used = [], 0
+    for line in lines[start:]:
+        if _trim(line) == END_OF_FILE:
+            if not used:
+                break
+            used += 1
+            break
+        if line == '':
+            chunk.append((' ', ''))
+        elif line[0] in ' +-':
+            chunk.append((line[0], line[1:]))
+        else:
+            break
+        used += 1
+    if not used:
+        raise PatchError('an update chunk holds no lines')
+    return chunk, start + used
+
+
 def patch_files(patch):
-    """[(op, path, hunks, source)] from an apply_patch body; hunks are lists of (' '|'-'|'+', text). source is the
-    path a Move to: leaves (the file is removed there), else None."""
-    files, cur = [], None
-    for line in patch.split('\n'):
-        m = FILE_OP.match(line)
-        if m:
-            cur = [m.group(1), m.group(2).strip(), [[]], None]
-            files.append(cur)
-            continue
-        if cur is None or line.startswith('*** End'):
-            continue
-        m = MOVE_TO.match(line)
-        if m:
-            cur[3] = cur[3] or cur[1]
-            cur[1] = m.group(1).strip()
-        elif line.startswith('@@'):
-            cur[2].append([])
-        elif line[:1] in (' ', '-', '+'):
-            cur[2][-1].append((line[0], line[1:]))
-        elif line == '':
-            cur[2][-1].append((' ', ''))
+    """[(op, path, hunks, source)] from an apply_patch body, read the way Codex reads it (see the grammar above);
+    PatchError when Codex would refuse the patch. hunks are lists of (' '|'-'|'+', text); source is the path a Move to:
+    leaves (the file is removed there), else None. Paths are exactly what Codex opens, leading spaces included."""
+    lines, files, i = patch_body(patch), [], 0
+    while i < len(lines):
+        head = _trim(lines[i])
+        i += 1
+        if head.startswith(ADD_FILE):
+            added = []
+            while i < len(lines) and lines[i].startswith('+'):
+                added.append(('+', lines[i][1:]))
+                i += 1
+            files.append(('Add', head[len(ADD_FILE):], [added], None))
+        elif head.startswith(DELETE_FILE):
+            files.append(('Delete', head[len(DELETE_FILE):], [], None))
+        elif head.startswith(UPDATE_FILE):
+            path, source = head[len(UPDATE_FILE):], None
+            if i < len(lines) and lines[i].startswith(MOVE_TO):
+                path, source = lines[i][len(MOVE_TO):].rstrip(RUST_WS), path
+                i += 1
+            chunks = []
+            while i < len(lines):
+                if not _trim(lines[i]):
+                    i += 1
+                    continue
+                if lines[i].startswith('***'):
+                    break
+                chunk, used = _update_chunk(lines[i:], not chunks)
+                chunks.append(chunk)
+                i += used
+            if not chunks:
+                raise PatchError('the update of %r holds no change' % path[:80])
+            files.append(('Update', path, chunks, source))
+        else:
+            raise PatchError('%r is not a hunk header' % head[:80])
     return [(op, path, [h for h in hunks if h], source) for op, path, hunks, source in files]
+
+
+def header_like_paths(text):
+    """Every path a header-like line names, in each spelling a reader might take from it (as written, without the
+    marker's one space, trimmed): checked against protected_dirs over and above what patch_files parses."""
+    out = set()
+    for line in str(text).split('\n'):
+        m = HEADER_LIKE.match(line.strip())
+        if not m:
+            continue
+        rest = m.group(1)
+        for p in (rest, rest[1:] if rest.startswith(' ') else rest, rest.strip(), _trim(rest), rest.rstrip(RUST_WS)):
+            if p:
+                out.add(p)
+    return out
+
+
+def _strings(value, depth=0):
+    if depth > 8:
+        return
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _strings(item, depth + 1)
 
 
 def apply_hunks(old, hunks):
@@ -96,16 +200,41 @@ def deny(reason):
     return common.deny_json(reason)
 
 
+def _protected(path, cwd):
+    """Codex opens a patch path literally (a leading ~ is a folder name); the home-folder reading is checked too."""
+    return common.protected_hit(path, cwd, literal=True) or common.protected_hit(path, cwd)
+
+
+UNREADABLE_PATCH = ('This patch is not in a form the guard can read (%s), so which files it writes cannot be checked; '
+                    'it is denied. Codex applies only *** Begin Patch / *** Add File: <path> ... *** End Patch.')
+
+
 def pre_patch(data):
     try:
         import budget  # in-process: a patch of many files costs one hook process, not one per file
     except BaseException as exc:  # a broken or missing budget.py must not let the patch through
         raise GuardFailed('budget.py could not be loaded: %r' % (exc,))
-    patch = str((data.get('tool_input') or {}).get('command') or '')
+    tool_input = data.get('tool_input') or {}
+    if not isinstance(tool_input, dict):
+        return deny(UNREADABLE_PATCH % 'tool_input is not an object')
+    patch = tool_input.get('command') if isinstance(tool_input.get('command'), str) else ''
     cwd = data.get('cwd') or os.getcwd()
-    files = patch_files(patch)
+    texts = list(_strings(tool_input))
+    suspects = set().union(*(header_like_paths(t) for t in texts)) if texts else set()
+    if any(_protected(p, cwd) for p in suspects):  # every spelling of every header-like line
+        return deny(common.PROTECTED_MSG % common.user())
+    if not patch.strip(RUST_WS):
+        if any(t.strip() for t in texts):
+            return deny(UNREADABLE_PATCH % 'no patch text in tool_input.command')
+        return ''
+    try:
+        files = patch_files(patch)
+    except PatchError as exc:
+        return deny(UNREADABLE_PATCH % exc)
+    if not files:
+        return deny(UNREADABLE_PATCH % 'it names no file')
     for op, path, hunks, source in files:  # every path the patch writes, deletes or moves away from
-        if any(p and common.protected_hit(p, cwd) for p in (path, source)):
+        if any(p and _protected(p, cwd) for p in (path, source)):
             return deny(common.PROTECTED_MSG % common.user())
     for op, path, hunks, source in files:
         if op == 'Delete':

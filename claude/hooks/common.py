@@ -205,11 +205,12 @@ def _fold(text):
     return text.lower() if sys.platform == 'darwin' else text  # macOS volumes ignore case
 
 
-def protected_hit(path, cwd=None, ancestor=False):
+def protected_hit(path, cwd=None, ancestor=False, literal=False):
     """True when a file tool or patch path is, or sits in, a folder from config protected_dirs. The path is checked as
     written (made absolute against cwd) and canonically (symlinks resolved), so a link into a protected folder counts.
     A bare name matches that run of path components anywhere; an absolute or ~ entry matches by prefix, also through
-    its own symlinks. ancestor: a path that holds a protected entry counts too (deleting or moving a parent)."""
+    its own symlinks. ancestor: a path that holds a protected entry counts too (deleting or moving a parent).
+    literal: a leading ~ is a folder name, as Codex's apply_patch opens it, not the home folder."""
     names, roots = [], set()
     for d in config().get('protected_dirs') or []:
         d = os.path.expandvars(str(d).strip()).rstrip('/')
@@ -222,7 +223,8 @@ def protected_hit(path, cwd=None, ancestor=False):
             names.append(_fold(os.path.normpath(d)).split(os.sep))
     if not names and not roots:
         return False
-    full = os.path.abspath(os.path.join(cwd or os.getcwd(), os.path.expanduser(str(path))))
+    path = str(path) if literal else os.path.expanduser(str(path))
+    full = os.path.abspath(os.path.join(cwd or os.getcwd(), path))
     for p in {_fold(os.path.normpath(full)), _fold(os.path.realpath(full))}:
         parts = p.split(os.sep)
         if any(parts[i:i + len(n)] == n for n in names for i in range(len(parts))):
