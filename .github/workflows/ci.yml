@@ -1,0 +1,38 @@
+# The kit's own gate: the whole unittest suite on every push and pull request, on the oldest and the newest Python the
+# kit supports. Read-only token, actions pinned to full commit SHAs, every job time-boxed.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: git identity for the suite's throwaway repos
+        run: |
+          git config --global user.name "agent-core-kit CI"
+          git config --global user.email "ci@example.invalid"
+          git config --global init.defaultBranch main
+      - name: unittest
+        timeout-minutes: 25
+        run: python -m unittest discover -s tests

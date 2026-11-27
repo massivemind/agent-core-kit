@@ -29,7 +29,7 @@ claude
 - macOS or Linux. Windows is not supported.
 - Python 3.9 or newer, standard library only.
 - git.
-- The Claude Code CLI (v2.1.251 or later, so each subagent's own model wins over the Sonnet default) and the Codex CLI, both signed in.
+- The Claude Code CLI (v2.1.251 or later, so each subagent's own model wins over the Sonnet default) and the Codex CLI (0.163 or later: the hook payloads `claude/hooks/codex_hook.py` reads were checked on codex-cli 0.163, and a later CLI that changes them needs a kit update), both signed in. These are the supported versions; the kit's own CI (`.github/workflows/ci.yml`) runs the whole suite on Python 3.9 and 3.13 on every push and pull request, with a read-only token, actions pinned to full commit SHAs and a timeout on every job.
 - `gh`, signed in, for the PR gate and `pr_review.py`.
 - Node.js, for OpenAI's Codex plugin for Claude Code (`/codex:review`, `pr_review.py <pr> codex`).
 - Optional: `zstd`, so the learning loop can read Codex's compressed sessions (`brew install zstd`).
