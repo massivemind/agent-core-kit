@@ -95,7 +95,7 @@ Some skills load on their own when the task matches: `explain-codebase`, `verify
 | `usage.py` | Claude and Codex plan usage in under 10 seconds, plus the routing call. A number it cannot read is reported as unknown, never guessed. |
 | `pr_review.py`, `claude-review.sh` | The two PR reviews and the read-only Claude review. |
 | `lane.sh` | Marks a worktree as one tool's lane. |
-| `codex_scratch.py` | A throwaway Codex home for tests. Scratch runs count against your Codex plan. |
+| `codex_scratch.py` | A throwaway Codex home for tests. It copies no credential file (sign the scratch home in on its own with `CODEX_HOME=<dir>/codex-home codex login`) and passes only an allowlist of environment variables, listed in its header: no tokens, keys or agent sockets. Scratch runs count against your Codex plan. |
 | `build.py`, `git_hooks.py`, `precommit.py` | What `install.sh` drives: builds, installs, checks, and the instruction-file pre-commit hook. |
 
 ## Model routing
