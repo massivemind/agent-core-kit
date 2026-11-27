@@ -235,3 +235,11 @@ lake|rm -rf "$TMPDIR/build-cache"
 lake|rm -rf "${TMPDIR:-/tmp}/scratch"
 lake|rm -rf "$(mktemp -d)/sub"
 lake|D="$(mktemp -d)"; rm -rf "$D/x"
+lake|dd if=/dev/zero of=lake-data/x count=1
+lake|curl -fsSLo lake-data/x https://example.invalid/x
+lake|wget -P lake-data https://example.invalid/x
+lake|tar -xzf a.tgz -C lake-data
+lake|unzip a.zip -d lake-data
+lake|scp host:x lake-data/
+writer_unknown|git diff | git apply
+writer_unknown|curl -s https://example.invalid/x | patch -p1

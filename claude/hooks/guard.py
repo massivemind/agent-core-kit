@@ -14,7 +14,9 @@ Deny, each with the alternative to use: staging everything (git add/stage -A/./-
 deleting main, plain force pushes (use --force-with-lease), remote deletes, mirror pushes, hard resets, git clean,
 discarding all changes, force-deleting branches and refs, dropping stashes, removing or pruning worktrees, history
 rewrites, recursive deletes outside build folders and temp inside compound commands, moving worktrees with mv,
-reading env files, writing into the protected folders listed in config protected_dirs, schema changes to the
+reading env files, writing into the protected folders listed in config protected_dirs (through the shell writers this
+guard knows: redirects, file utilities, patch appliers, archive extraction, compressors and downloads; a writer it does
+not know is not checked), schema changes to the
 Supabase projects listed in config protected_supabase outside the repo's scripts/deploy, applying learning-loop
 proposals directly, a shell that runs a script it cannot be shown (a pipe from anything but echo/printf/cat), and
 merging a PR into a gated branch before its review gate passes. A documented provider outage can use
@@ -68,7 +70,7 @@ SEARCH_VALUE = {'--include', '--exclude', '--exclude-dir', '--exclude-from', '--
                 '--directories', '--devices', '--binary-files', '--threads', '--max-columns', '--sort', '--sortr'}
 PATTERN_OPTS = {'-e', '-f', '--regexp', '--file', '--expression'}
 FILE_FLAGS = {'-g', '--glob', '--iglob', '--include', '-f', '--file'}  # options whose value is a file or a file glob
-LAKE_WRITERS = {'tee', 'truncate', 'chmod', 'chown', 'touch', 'shred', 'unlink', 'rmdir'}
+LAKE_WRITERS = {'tee', 'truncate', 'chmod', 'chown', 'touch', 'shred', 'unlink', 'rmdir', 'mkdir', 'mkfifo', 'mknod'}
 REGENERABLE = {'node_modules', 'dist', '.next', '.turbo', '.cache', 'coverage', '.pytest_cache',
                '.mypy_cache', '.ruff_cache', '__pycache__', '.parcel-cache', '.svelte-kit', '.vite', '.nuxt',
                '.output', '.venv', 'venv', '.vercel', '.wrangler', 'test-results', 'playwright-report', '.eggs'}
@@ -275,6 +277,10 @@ class Protected:
         parts = [x for x in c.split('/') if x and '$' not in x and '`' not in x]
         return any(t in _fold('/' + '/'.join(parts) + '/') for t in self.tails)
 
+    def active(self):
+        """True when any protected folder is configured."""
+        return bool(self.paths or self.names)
+
     def hit(self, token, ancestor=False):
         """True when token is, or sits in, a protected folder. ancestor: a folder that holds one counts too (rm -r, mv)."""
         if (self.paths or self.name_re) and getattr(token, 'path_uncertain', False):
@@ -411,6 +417,10 @@ MSG = {
     'lake': ('This writes to a protected folder (protected_dirs in config), which is read-only unless ' + USER +
              ' says otherwise. Prove it on a scratch copy first. For additive backups, use a literal timestamp '
              'in the filename; an unknown basename cannot be verified as a safe snapshot.'),
+    'writer_unknown': ('This command writes files the guard cannot name (%s), so whether it writes into a protected '
+                       'folder (protected_dirs in config) cannot be checked; it is denied. Name the input and the '
+                       'target folder on the command line (a patch file, -C/-d <folder>, -o <file>), outside the '
+                       'protected folders.'),
     'apply': ('Do not apply learning-loop proposals yourself. Leave them in ' + PROPOSALS + ' for ' + USER_S +
               ' review and tell ' + USER + ' how many are waiting.'),
     'gated': ('Claude Code asks you before spawning this subagent because %s is gated in local/config.json '
@@ -2035,7 +2045,7 @@ def raw_words(args, rest, ref):
 
 
 def git_decision(args):
-    args, _ = split_redirects(args)
+    args, git_redirs = split_redirects(args)
     STATE['raw'], _ = split_redirects(STATE['raw'])
     head = git_head(args)
     if not head:
@@ -2049,6 +2059,12 @@ def git_decision(args):
         owner = lane_owner(where)
         if owner and owner != (os.environ.get('AGENT_CORE_TOOL') or 'claude'):
             return 'deny', MSG['lane']
+    if sub == 'apply' and PROTECTED.active():
+        known = STATE['cwd'] is not None or any(
+            a == '-C' and k + 1 < len(args) and os.path.isabs(os.path.expanduser(args[k + 1])) for k, a in enumerate(args))
+        decision = git_apply_decision(rest, where, tree, git_redirs, known)
+        if decision:
+            return decision
     if sub in ('add', 'stage'):
         if STATE['xargs']:
             return 'deny', MSG['stage']  # xargs appends or replaces paths the guard has not seen
@@ -3283,11 +3299,15 @@ def analyze_command(toks, depth, raw=None, mutations=None):
         return move_decision(dest, sources, depth)
     if prog in ('cp', 'rsync', 'ditto', 'install', 'scp'):
         dest, p = destination(args, 'te' if prog == 'rsync' else ('PioFclSJ' if prog == 'scp' else 't'))
-        if prog != 'scp' and dest and PROTECTED.hit(dest):
-            return 'deny', MSG['lake']
+        if dest and PROTECTED.hit(dest) and (prog != 'scp' or not re.match(r'^[^/]*:', dest)):
+            return 'deny', MSG['lake']  # scp: only a local destination (no host: before its first slash) is written here
         if any(env_hit(x) for x in p if x != dest):
             return 'deny', MSG['env']
         return None
+    if prog in SHELL_WRITERS and PROTECTED.active():
+        decision = writer_decision(prog, args)
+        if decision:
+            return decision
     if prog in LAKE_WRITERS:
         return ('deny', MSG['lake']) if any(PROTECTED.hit(a) for a in args if not a.startswith('-')) else None
     if prog == 'ln':
@@ -3313,6 +3333,475 @@ def analyze_command(toks, depth, raw=None, mutations=None):
     return None
 
 
+
+
+# ---------------------------------------------------------------- programs that write files their options name
+# Shell writers the guard reads for their targets (review AGENT-CORE-KIT-FIX-REVIEW-2 2), each checked against
+# protected_dirs like a redirect's target: a patch applier's files (apply_patch, patch, git apply, below), dd's of=,
+# an archive extracted into a folder, a compressor's file operands, a download's output file or folder. When the
+# guard cannot name what a writer writes (a patch from an unreadable pipe, an archive that may hold absolute paths, a
+# config file of options), it denies while protected folders are configured. This is a list: a writer it does not
+# know (a script, a compiler, a converter with an output option) is not checked, and the README says so.
+PATCHERS = {'apply_patch', 'applypatch'}  # Codex's patch format, as its shell tool runs it
+COMPRESSORS = {'gzip', 'gunzip', 'pigz', 'unpigz', 'bzip2', 'bunzip2', 'pbzip2', 'xz', 'unxz', 'lzma', 'unlzma',
+               'lzip', 'zstd', 'unzstd', 'lz4', 'unlz4', 'compress', 'uncompress', 'brotli'}
+ARCHIVERS = {'tar', 'gtar', 'bsdtar', 'unzip', 'zip', '7z', '7za', '7zr', '7zz', 'unrar', 'rar', 'cpio', 'ar'}
+SHELL_WRITERS = PATCHERS | COMPRESSORS | ARCHIVERS | {'dd', 'patch', 'curl', 'wget', 'codex'}  # and scp, with cp
+CURL_FILES = {'-o', '--output', '-D', '--dump-header', '-c', '--cookie-jar', '--trace', '--trace-ascii', '--stderr',
+              '--libcurl', '--etag-save', '--hsts', '--alt-svc', '--output-dir'}
+CURL_LETTERS = 'AbcCdDeEFHhKmoPQrtTuUwxXyYz'  # short options that take a value
+WGET_FILES = {'--output-document', '--output-file', '--append-output', '--directory-prefix', '--save-cookies',
+              '--warc-file'}
+WGET_LETTERS = 'aABDeiIloOPQRtTUwX'
+TAR_LETTERS = 'bCfFgHIKLNTVX'
+PATCH_LETTERS = 'BdDFgioprVYz'
+DIFF_PATH = re.compile(r'^(?:\+\+\+|---|\*\*\*|Index:|rename (?:from|to)|copy (?:from|to)|diff --git|Binary files)[ \t]+(.*)$')
+
+
+def _long(arg, names, shortest=4):
+    """(name, value or None) when arg is one of the long options names, also as an unambiguous getopt-style prefix
+    (--out=x) and with =value; else None. Any prefix of a name counts, so a guess errs towards a check."""
+    name, eq, value = arg.partition('=')
+    if name in names or (len(name) >= shortest and any(n.startswith(name) for n in names)):
+        return name, (value if eq else None)
+    return None
+
+
+def literal_path(path, base=None):
+    """A path that comes from file content, not from the shell (a patch header): no expansion, made absolute against
+    base (else the tracked folder). Uncertain when base is."""
+    if base is not None and not os.path.isabs(path):
+        return join_tok(base, path)
+    token = ExpandedOperand(path)
+    token.source_operand = path
+    token.path_uncertain = False
+    return token
+
+
+def join_tok(base, path):
+    """base/path as one operand that is uncertain when either part is (a $VAR the guard could not expand)."""
+    token = ExpandedOperand(os.path.join(base, path))
+    token.source_operand = token
+    token.path_uncertain = bool(getattr(base, 'path_uncertain', False) or getattr(path, 'path_uncertain', False)
+                                or unresolved_path(str(base), str(base)))
+    return token
+
+
+def stdin_texts(redirs):
+    """[text] a command reads on stdin: its heredocs, here-strings and < files, else the text the previous pipeline
+    stage prints; None in the list for a source the guard cannot read. [] when it reads no stdin the guard can see."""
+    texts = []
+    for op, target in redirs:
+        if op in ('<<', '<<-') and target.startswith(HEREDOC_MARK):
+            texts.append(proven_heredoc_body(target))
+        elif op == '<<<':
+            value = expand(target)
+            texts.append(None if unresolved_path(value, target) else value + '\n')
+        elif op == '<':
+            value = expand(target)
+            texts.append(None if unresolved_path(value, target) else read_text(value))
+    if not texts and STATE['pipe']:
+        texts.append(piped_text(STATE['pipe'][-1]))
+    return texts
+
+
+def diff_paths(text):
+    """Every path a unified, context or git diff names in its file headers, each also with leading folders stripped
+    (patch -p and git apply -p pick one of these)."""
+    out = set()
+    for line in str(text).split('\n'):
+        m = DIFF_PATH.match(line.rstrip('\r'))
+        if not m:
+            continue
+        rest = m.group(1)
+        words = [rest.split('\t')[0].strip()] + rest.split()
+        for word in words:
+            word = word.strip('"\'')
+            if not word or word == '/dev/null':
+                continue
+            parts = [p for p in word.split('/') if p]
+            out.add(word)
+            out.update('/'.join(parts[k:]) for k in range(len(parts)))
+    return out
+
+
+def _patch_text_paths(text):
+    """Paths an apply_patch (Codex format) patch writes or deletes, every header-like spelling included; None when it
+    is not a patch Codex would read."""
+    import codex_hook
+    try:
+        files = codex_hook.patch_files(text)
+    except codex_hook.PatchError:
+        files = []
+    named = {p for op, path, hunks, source in files for p in (path, source) if p} | codex_hook.header_like_paths(text)
+    return (named if files else None), named
+
+
+def apply_patch_decision(args, redirs):
+    """apply_patch <patch> / apply_patch <<EOF: every path the patch names, relative to the tracked folder."""
+    plain = [a for a in args if a != '--']
+    if plain:
+        texts = [None if getattr(plain[0], 'path_uncertain', False) else plain[0]]
+    else:
+        texts = stdin_texts(redirs)
+    for text in texts:
+        if text is None:
+            return 'deny', MSG['writer_unknown'] % 'a patch the guard cannot read'
+        parsed, named = _patch_text_paths(text)
+        for path in named:
+            for spelling in (path, './' + path if path.startswith('~') else path):
+                if PROTECTED.hit(literal_path(spelling)):
+                    return 'deny', MSG['lake']
+        if parsed is None:
+            return 'deny', MSG['writer_unknown'] % 'a patch that is not in apply_patch form'
+    return None
+
+
+PATCH_LONG = {'--directory': 'd', '--input': 'i', '--output': 'o', '--reject-file': 'r', '--dry-run': 'C',
+              '--check': 'C'}
+PATCH_LONG_VALUES = {'--strip', '--fuzz', '--prefix', '--basename-prefix', '--suffix', '--version-control',
+                     '--define', '--quoting-style', '--reject-format', '--read-only', '--get', '--debug'}
+
+
+def patch_decision(args, redirs):
+    """patch(1): its -o/-r outputs and original-file operand, and every file the diff names (each -p reading),
+    relative to -d or the tracked folder. A diff it cannot read is denied whatever the operands say: an operand may be
+    an option's value."""
+    values, plain, k = {}, [], 0
+    while k < len(args):
+        a = args[k]
+        if a.startswith('--') and a != '--':
+            name, eq, value = a.partition('=')
+            hit = [v for n, v in PATCH_LONG.items() if n == name or (len(name) >= 4 and n.startswith(name))]
+            takes = hit and hit[0] != 'C' or any(n.startswith(name) for n in PATCH_LONG_VALUES)
+            if not eq and takes and k + 1 < len(args):
+                value, k = args[k + 1], k + 1
+            for letter in hit:
+                values.setdefault(letter, []).append(value)
+        elif a.startswith('-') and len(a) > 1 and a != '--':
+            for n, ch in enumerate(a[1:], 1):
+                if ch in PATCH_LETTERS + 'x':
+                    value = a[n + 1:]
+                    if not value and k + 1 < len(args):
+                        value, k = args[k + 1], k + 1
+                    values.setdefault(ch, []).append(value)
+                    break
+                values.setdefault(ch, [])
+        elif a != '--':
+            plain.append(a)
+        k += 1
+    if 'C' in values:
+        return None  # --dry-run (GNU) or -C (BSD): writes nothing
+    base = (values.get('d') or [None])[-1]
+    targets = list(values.get('o', [])) + list(values.get('r', []))
+    if base is not None:
+        targets.append(base)
+    if plain:  # patch [options] originalfile [patchfile]: the original is the file it changes
+        targets.append(plain[0] if base is None else join_tok(base, plain[0]))
+    if any(PROTECTED.hit(t if isinstance(t, ExpandedOperand) else operand_value(t, t)) for t in targets
+           if t and t != '-'):
+        return 'deny', MSG['lake']
+    source = (values.get('i') or plain[1:2] or [None])[-1]
+    if source and source != '-':
+        value = expand(source)
+        texts = [None if unresolved_path(value, source) else read_text(value)]
+    else:
+        texts = stdin_texts(redirs)
+    if None in texts:
+        return 'deny', MSG['writer_unknown'] % 'a diff the guard cannot read'
+    where = None
+    if base is not None:
+        where = base if isinstance(base, ExpandedOperand) else operand_value(base, base)
+        if not os.path.isabs(os.path.expanduser(where)):
+            where = join_tok(STATE['cwd'], where) if STATE['cwd'] is not None else None
+            if where is None:
+                return 'deny', MSG['lake']  # -d into a folder the guard cannot place
+    for text in texts:
+        for path in diff_paths(text):
+            if PROTECTED.hit(literal_path(path, where)):
+                return 'deny', MSG['lake']
+    return None
+
+
+def _repo_root(where):
+    here = os.path.abspath(where)
+    while True:
+        if os.path.exists(os.path.join(here, '.git')):
+            return here
+        up = os.path.dirname(here)
+        if up == here:
+            return None
+        here = up
+
+
+GIT_APPLY_LONG = ('--directory', '--build-fake-ancestor', '--include', '--exclude', '--whitespace', '--check',
+                  '--stat', '--numstat', '--summary', '--apply', '--cached')
+
+
+def git_apply_decision(rest, where, tree, redirs, known):
+    """git apply: every path its diffs name (each -p reading), under --directory, from the work tree's top and from the
+    folder it runs in. Nothing for --check, --stat, --numstat, --summary (without --apply) and --cached, which leave
+    the work tree alone. known: the folder it runs in is known."""
+    prefix, files, modes, outputs, end, k = '', [], set(), [], False, 0
+    while k < len(rest):
+        a = rest[k]
+        if end or a == '-' or not a.startswith('-'):
+            files.append(a)
+        elif a == '--':
+            end = True
+        elif a.startswith('--'):
+            name, eq, value = a.partition('=')
+            hit = [n for n in GIT_APPLY_LONG if n == name or (len(name) >= 5 and n.startswith(name))]
+            if hit and hit[0] in ('--directory', '--build-fake-ancestor', '--include', '--exclude', '--whitespace'):
+                if not eq and k + 1 < len(rest):
+                    value, k = rest[k + 1], k + 1
+                if hit[0] == '--directory':
+                    prefix = value
+                elif hit[0] == '--build-fake-ancestor':
+                    outputs.append(value)
+            modes.update(hit)
+        k += 1
+    if not modes & {'--apply'} and modes & {'--check', '--stat', '--numstat', '--summary', '--cached'}:
+        return None
+    if any(PROTECTED.hit(o) for o in outputs if o):
+        return 'deny', MSG['lake']
+    if tree == '':
+        return 'deny', MSG['writer_unknown'] % 'a work tree the guard cannot tell'
+    texts = []
+    for f in files or ['-']:
+        if f == '-':
+            texts += stdin_texts(redirs)
+            continue
+        value = expand(f)
+        texts.append(None if unresolved_path(value, f) else read_text(os.path.join(where, os.path.expanduser(value))))
+    if None in texts:
+        return 'deny', MSG['writer_unknown'] % 'a diff the guard cannot read'
+    if not texts:
+        return None
+    if not known:
+        return 'deny', MSG['lake']  # the folder it applies in is unknown
+    bases = {b for b in (tree, _repo_root(where), where) if b}
+    for text in texts:
+        for path in diff_paths(text):
+            for base in bases:
+                if PROTECTED.hit(literal_path(os.path.join(prefix or '', path), base)):
+                    return 'deny', MSG['lake']
+    return None
+
+
+def _short_values(args, letters, wanted, flags=''):
+    """Short options of a getopt-style program: ({letter: [values]} for the letters in wanted, the flag letters of
+    flags seen, the arguments that are not options or option values)."""
+    found, seen, plain, k, end = {}, set(), [], 0, False
+    while k < len(args):
+        a = args[k]
+        if end or a == '-' or not a.startswith('-') or a.startswith('--'):
+            if a == '--' and not end:
+                end = True
+            elif end or not a.startswith('--'):
+                plain.append(a)
+            k += 1
+            continue
+        for n, ch in enumerate(a[1:], 1):
+            if ch in flags:
+                seen.add(ch)
+            if ch in letters:
+                value = a[n + 1:]
+                if not value and k + 1 < len(args):
+                    value, k = args[k + 1], k + 1
+                if ch in wanted:
+                    found.setdefault(ch, []).append(value)
+                break
+        k += 1
+    return found, seen, plain
+
+
+def download_targets(prog, args):
+    """(files and folders a download writes, an opaque reason or None) for curl and wget."""
+    targets, opaque = [], None
+    if prog == 'curl':
+        remote, upload, out_dir = False, False, None
+        for k, a in enumerate(args):
+            if a.startswith('--'):
+                name, eq, value = a.partition('=')
+                value = value if eq else (args[k + 1] if k + 1 < len(args) else '')
+                if name in CURL_FILES:
+                    targets.append(value)
+                    if name == '--output-dir':
+                        out_dir = value
+                elif name in ('--remote-name', '--remote-name-all', '--remote-header-name'):
+                    remote = True
+                elif name == '--upload-file':
+                    upload = True
+                elif name == '--config':
+                    opaque = 'curl options read from a config file'
+        found, seen, plain = _short_values(args, CURL_LETTERS, 'oDcKT', flags='OJ')
+        targets += found.get('o', []) + found.get('D', []) + found.get('c', [])
+        if 'K' in found:
+            opaque = 'curl options read from a config file'
+        if seen or remote:
+            targets.append(out_dir or '.')  # -O and -J name the file after the URL, in the current folder
+        if upload or 'T' in found:
+            targets += [a for a in args if re.match(r'^file:', a)]  # an upload to a file: URL writes that file
+        return [t for t in targets if t and t != '-'], opaque
+    # wget: every download lands in -O's file, else under -P's folder or the current folder
+    document, folder, spider = None, None, False
+    for k, a in enumerate(args):
+        opt = _long(a, WGET_FILES | {'--spider'}, shortest=5)
+        if not opt:
+            continue
+        name, value = opt
+        if '--spider'.startswith(name):
+            spider = True
+            continue
+        value = value if value is not None else (args[k + 1] if k + 1 < len(args) else '')
+        targets.append(value)
+        if '--output-document'.startswith(name):
+            document = value
+        elif '--directory-prefix'.startswith(name):
+            folder = value
+    found, seen, plain = _short_values(args, WGET_LETTERS, 'OPoa')
+    targets += found.get('o', []) + found.get('a', [])
+    document = (found.get('O') or [document])[-1]
+    folder = (found.get('P') or [folder])[-1]
+    if document:
+        targets.append(document if folder is None or os.path.isabs(os.path.expanduser(document))
+                       else join_tok(folder, document))
+    if not spider and not document:
+        targets.append(folder or '.')
+    return [t for t in targets if t and t != '-'], opaque
+
+
+def archive_targets(prog, args):
+    """(folders and files an archiver, compressor or extractor writes, an opaque reason or None)."""
+    if prog in ('tar', 'gtar', 'bsdtar'):
+        words, modes, dirs, archives, outputs, stdout, absolute = list(args), set(), [], [], [], False, False
+        if words and not words[0].startswith('-'):  # the old form: tar xzf a.tar -C dir
+            key, words = words[0], words[1:]
+            for ch in key:
+                modes.add(ch)
+                if ch in TAR_LETTERS:
+                    value, words = (words[0], words[1:]) if words else ('', words)
+                    (dirs if ch == 'C' else archives if ch == 'f' else outputs if ch == 'g' else []).append(value)
+        k = 0
+        while k < len(words):
+            a = words[k]
+            opt = _long(a, {'--directory', '--file', '--listed-incremental', '--extract', '--get', '--create',
+                            '--append', '--update', '--catenate', '--concatenate', '--delete', '--to-stdout',
+                            '--to-command', '--absolute-names'})
+            if opt:
+                name, value = opt
+                full = next(n for n in ('--directory', '--file', '--listed-incremental', '--extract', '--get',
+                                        '--create', '--append', '--update', '--catenate', '--concatenate', '--delete',
+                                        '--to-stdout', '--to-command', '--absolute-names') if n.startswith(name))
+                if full in ('--directory', '--file', '--listed-incremental', '--to-command'):
+                    if value is None and k + 1 < len(words):
+                        value, k = words[k + 1], k + 1
+                    if full == '--to-command':
+                        return [], 'tar --to-command runs a program'
+                    (dirs if full == '--directory' else archives if full == '--file' else outputs).append(value or '')
+                else:
+                    modes.add({'--extract': 'x', '--get': 'x', '--create': 'c', '--append': 'r', '--update': 'u',
+                               '--catenate': 'A', '--concatenate': 'A', '--delete': '--delete', '--to-stdout': 'O',
+                               '--absolute-names': 'P'}[full])
+            elif a.startswith('-') and not a.startswith('--') and len(a) > 1:
+                for n, ch in enumerate(a[1:], 1):
+                    modes.add(ch)
+                    if ch in TAR_LETTERS:
+                        value = a[n + 1:]
+                        if not value and k + 1 < len(words):
+                            value, k = words[k + 1], k + 1
+                        (dirs if ch == 'C' else archives if ch == 'f' else outputs if ch == 'g' else []).append(value)
+                        break
+            k += 1
+        stdout, absolute = 'O' in modes, 'P' in modes
+        targets = list(outputs)
+        if modes & {'c', 'r', 'u', 'A', '--delete'}:
+            targets += archives
+        if 'x' in modes and not stdout:
+            if absolute:
+                return targets, 'tar -P extracts absolute paths'
+            chain = None
+            for d in dirs:  # each -C is taken from the folder the one before it entered
+                chain = d if chain is None or os.path.isabs(os.path.expanduser(d)) else join_tok(chain, d)
+                targets += [d, chain]
+            if not dirs:
+                targets.append('.')
+        return targets, None
+    if prog == 'unzip':
+        found, seen, plain = _short_values(args, 'dx', 'd', flags='lptcvzZ:')
+        if seen - {':'}:
+            return [], None  # lists, tests or prints to stdout
+        if ':' in seen:
+            return [], 'unzip -: extracts paths outside the target folder'
+        return found.get('d') or ['.'], None
+    if prog == 'zip':
+        found, seen, plain = _short_values(args, 'bOntiIxZsP', 'O', flags='m')
+        return (found.get('O') or []) + plain[:1] + (plain[1:] if 'm' in seen else []), None  # -m removes the files
+    if prog in ('7z', '7za', '7zr', '7zz'):
+        command = next((a for a in args if not a.startswith('-')), '')
+        if '-so' in args or command in ('l', 't', 'h', 'i', 'b'):
+            return [], None
+        if command in ('x', 'e'):
+            return [a[2:] for a in args if a.startswith('-o')] or ['.'], None
+        rest = [a for a in args if not a.startswith('-')][1:]
+        return rest[:1], None  # a, u, d, rn: the archive
+    if prog in ('unrar', 'rar'):
+        command = next((a for a in args if not a.startswith('-')), '')
+        rest = [a for a in args if not a.startswith('-')][1:]
+        if command in ('x', 'e'):
+            return [a[3:] for a in args if a.startswith('-op')] + [a for a in rest[1:] if a.endswith('/')] + ['.'], None
+        return (rest[:1] if command and command not in ('l', 'lt', 'lb', 'v', 'vt', 'vb', 't', 'p') else []), None
+    if prog == 'cpio':
+        letters = ''.join(a[1:] for a in args if a.startswith('-') and not a.startswith('--'))
+        longs = {a.split('=', 1)[0] for a in args if a.startswith('--')}
+        found, seen, plain = _short_values(args, 'DFOIEHMRC', 'DFO')
+        if 'i' in letters or '--extract' in longs:
+            if '--no-absolute-filenames' not in longs:
+                return [], 'cpio -i extracts the paths the archive names, absolute ones included'
+            return found.get('D') or [a.split('=', 1)[1] for a in args if a.startswith('--directory=')] or ['.'], None
+        if 'p' in letters or '--pass-through' in longs:
+            return plain[-1:], None
+        return found.get('F', []) + found.get('O', []), None
+    if prog == 'ar':
+        key = args[0].lstrip('-') if args else ''
+        if 'x' in key:
+            return ['.'], None
+        if set(key) & set('rqdms'):
+            return [a for a in args[1:] if not a.startswith('-')][:1], None
+        return [], None
+    # a compressor writes next to each file operand and removes it, unless it prints to stdout or only tests or lists
+    found, seen, plain = _short_values(args, 'oSTMDB', 'o', flags='cltd')
+    longs = {a.split('=', 1)[0] for a in args if a.startswith('--')}
+    if seen & set('clt') or longs & {'--stdout', '--to-stdout', '--list', '--test'}:
+        return found.get('o', []), None
+    return found.get('o', []) + [a for a in plain if a != '-'], None
+
+
+def writer_decision(prog, args):
+    """The deny for a shell writer whose target sits in a protected folder, or whose target cannot be named."""
+    plain, redirs = split_redirects(args)
+    if prog in PATCHERS:
+        return apply_patch_decision(plain, redirs)
+    if prog == 'codex':
+        if plain[:1] == ['--codex-run-as-apply-patch']:
+            return apply_patch_decision(plain[1:], redirs)
+        if plain[:1] in (['apply'], ['a']):
+            return 'deny', MSG['writer_unknown'] % 'codex apply writes the diff of a cloud task'
+        return None
+    if prog == 'patch':
+        return patch_decision(plain, redirs)
+    if prog == 'dd':
+        targets, opaque = [a for a in plain if a.startswith('of=')], None
+    elif prog in ('curl', 'wget'):
+        targets, opaque = download_targets(prog, plain)
+    else:
+        targets, opaque = archive_targets(prog, plain)
+    if any(PROTECTED.hit(t if isinstance(t, ExpandedOperand) else operand_value(t, t)) for t in targets if t):
+        return 'deny', MSG['lake']
+    if opaque:
+        return 'deny', MSG['writer_unknown'] % opaque
+    return None
 
 
 class TooDeep(Exception):
