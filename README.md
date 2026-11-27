@@ -61,7 +61,7 @@ Rerun `/setup` any time to change answers.
 | A pre-commit hook | every git repo under `projects_root` (off when it is empty) |
 | What the installer replaced | `local/backups/<timestamp>/` |
 
-Skills and agents are tracked in manifests. The installer adds or replaces only its own files and leaves anything of yours with the same name alone, with a message. If `~/.claude/CLAUDE.md` or another file it writes is a symlink (dotfiles), the link stays and the content goes through it.
+Skills and agents are tracked in manifests. The installer adds or replaces only its own files and leaves anything of yours with the same name alone, with a message. An agent or skill the kit stops shipping is not left silently active: `--sync` names it and `--check` reports it as drift until you confirm with `bash install.sh --sync --archive-removed`, which moves it into that run's backup (`--restore` brings it back). If `~/.claude/CLAUDE.md` or another file it writes is a symlink (dotfiles), the link stays and the content goes through it.
 
 The pre-commit hook is skipped, with a message, in repos whose hooks come from the pre-commit framework, husky or lefthook. A hook of your own is chained only when you run `install.sh`, never silently at session start.
 

@@ -668,19 +668,51 @@ def managed_pairs():
 
 # ---------------------------------------------------------------- install
 
+ARCHIVE_FLAG = '--archive-removed'
+
+
+def archive_removed():
+    """install.sh --sync --archive-removed: the user confirmed that removed kit agents and skills may be archived."""
+    return os.environ.get('AGENT_CORE_ARCHIVE_REMOVED') == '1'
+
+
+def still_active(kind, name, dest):
+    print('%s: %s is no longer in agent-core-kit but is still installed in %s, so it stays active. Archive it (moved '
+          'into the backup, restorable) with: %s %s' % (kind, name, common.tilde(dest), sync_cmd(), ARCHIVE_FLAG))
+
+
 def write_agent_manifest(dest, all_pairs, owned_pairs):
     """List the agent files the kit manages in dest (the same manifest skills use), so a same-named file of yours is
-    never taken for the kit's. A file the kit no longer ships stays listed while it exists."""
+    never taken for the kit's. A file the kit no longer ships stays listed (and --check reports it) while it exists,
+    unless the sync was confirmed with --archive-removed, which moves it into the backup."""
     if not os.path.isdir(dest):
         return
     kit = set(os.path.basename(d) for _, d in all_pairs)
     mine_now = [os.path.basename(d) for _, d in owned_pairs if os.path.exists(d)]
-    gone = [g for g in read_manifest(dest) if g not in kit and os.path.exists(os.path.join(dest, g))]
+    gone = [g for g in read_manifest(dest) if g not in kit and os.path.lexists(os.path.join(dest, g))]
+    if archive_removed():
+        for g in gone:
+            print('agents: archived %s, which the kit no longer ships, to %s' % (g, common.tilde(
+                BACKUP.move(os.path.join(dest, g)))))
+        gone = []
     write_json(manifest_path(dest), {'managed': sorted(set(mine_now + gone)),
                                               'source': os.path.join(CORE, 'claude', 'agents')})
     for g in gone:
-        print('agents: %s is no longer in agent-core-kit; archive it with: %s %s'
-              % (g, common.kit_cmd('bin/trash.py'), common.tilde(os.path.join(dest, g))))
+        still_active('agents', g, dest)
+
+
+def removed_managed():
+    """Installed agents and skills the kit's manifests own but the kit no longer ships."""
+    out = []
+    for dest, ships in ((claude_agents_dir(), [os.path.basename(d) for _, d in claude_agent_pairs()]),
+                        (codex_agents_dir(), [os.path.basename(d) for _, d in codex_agent_pairs()])):
+        out += [os.path.join(dest, g) for g in read_manifest(dest) if g not in ships and
+                os.path.lexists(os.path.join(dest, g))]
+    for dest, tool in zip(SKILL_DIRS, ('claude', 'codex')):
+        names = skills_for(tool)
+        out += [os.path.join(dest, g) for g in read_manifest(dest) if g not in names and
+                os.path.lexists(os.path.join(dest, g))]
+    return out
 
 
 def report_alone(alone, dest):
@@ -745,14 +777,16 @@ def install_skills():
             for p in walk_files(src):
                 put(p, os.path.join(dst, os.path.relpath(p, src)))
             owned.append(n)
-        gone = sorted(set(managed) - set(names))
-        write_json(manifest_path(dest), {
-            'managed': sorted(owned + [g for g in gone if os.path.exists(os.path.join(dest, g))]), 'source': SKILLS})
+        gone = [g for g in sorted(set(managed) - set(names)) if os.path.lexists(os.path.join(dest, g))]
+        if archive_removed():
+            for g in gone:
+                print('skills: archived %s, which the kit no longer ships, to %s' % (g, common.tilde(
+                    BACKUP.archive(os.path.join(dest, g)))))
+            gone = []
+        write_json(manifest_path(dest), {'managed': sorted(owned + gone), 'source': SKILLS})
         print('skills: %d installed in %s' % (len(owned), common.tilde(dest)))
         for g in gone:
-            if os.path.exists(os.path.join(dest, g)):
-                print('skills: %s is no longer in agent-core-kit; archive it with: %s %s'
-                      % (g, common.kit_cmd('bin/trash.py'), common.tilde(os.path.join(dest, g))))
+            still_active('skills', g, dest)
     save_state()
     return 0
 
@@ -1214,6 +1248,9 @@ def check(after_install=False):
             bucket.append('missing  ' + dst)
         elif digest(src) != digest(dst):
             bucket.append('differs  ' + dst)
+    for path in removed_managed():  # named by the sync; archived only after --archive-removed
+        (tolerated if after_install else problems).append(
+            'removed  %s (no longer in the kit, still active; archive it with: %s %s)' % (path, sync_cmd(), ARCHIVE_FLAG))
     ours = load_json(os.path.join(BUILD, 'claude', 'settings.json')) or {}
     cur = load_json_safe(os.path.join(CLAUDE_DIR, 'settings.json')) or {}
     if cur.get('model') != ours.get('model'):

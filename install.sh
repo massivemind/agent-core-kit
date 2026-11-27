@@ -2,7 +2,10 @@
 # agent-core-kit installer for Claude Code and Codex: one rulebook, subagents, hooks and skills for both.
 #
 #   bash install.sh                    first install; when the kit is already installed, the same as --sync
-#   bash install.sh --sync             rebuild and copy rules, subagents, skills and hooks; refresh git pre-commit hooks
+#   bash install.sh --sync [--archive-removed]
+#                                      rebuild and copy rules, subagents, skills and hooks; refresh git pre-commit hooks.
+#                                      --archive-removed confirms moving agents and skills the kit no longer ships into
+#                                      the backup; without it they stay, and --check reports them
 #   bash install.sh --check            show drift between this kit (plus your local/ folder) and what is installed
 #   bash install.sh --update <tag|commit> [--confirm <commit>]
 #                                      fetch, refuse a branch, show the diff of every managed file, and only after you
@@ -59,7 +62,7 @@ die() { echo "agent-core: $*" >&2; exit 1; }
 warn() { echo "warning: $*" >&2; }
 
 usage() {
-  sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 preflight() {
@@ -339,6 +342,11 @@ case "${1:-}" in
     fi
     ;;
   --sync)
+    case "${2:-}" in
+      "") ;;
+      --archive-removed) export AGENT_CORE_ARCHIVE_REMOVED=1 ;;
+      *) die "unknown option $2 for --sync (use --archive-removed)" ;;
+    esac
     preflight
     if is_installed; then sync_install; else first_install; fi
     ;;
