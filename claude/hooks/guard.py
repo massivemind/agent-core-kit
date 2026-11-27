@@ -415,6 +415,10 @@ MSG = {
               ' review and tell ' + USER + ' how many are waiting.'),
     'gated': ('Claude Code asks you before spawning this subagent because %s is gated in local/config.json '
               '(gated_models). Say yes only if the task needs that model; take it out of gated_models to stop the prompt.'),
+    'agent_unknown': ('Claude Code asks you before spawning this subagent because no definition of %r was found (the '
+                      'managed, project, user, plugin and kit agent folders, subfolders included, and the built-in '
+                      'agents), so the model it runs on is unknown and may be gated in local/config.json '
+                      '(gated_models). Say yes only if you know which model it uses.'),
     'supabase': ('Supabase project %s is protected%s. Schema changes go only through the repo\'s scripts/deploy. '
                  'If the repo has no scripts/deploy yet, say so and stop.'),
 }
@@ -3630,12 +3634,27 @@ ADVISOR_MODEL = 'fable'  # claude/agents/advisor.md
 # Claude Code's own alias mapping: these variables point a model alias at another model id
 ALIAS_ENV = {'opus': 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'sonnet': 'ANTHROPIC_DEFAULT_SONNET_MODEL',
              'haiku': 'ANTHROPIC_DEFAULT_HAIKU_MODEL'}
+# Claude Code's built-in subagents and the models its subagent documentation gives them (code.claude.com/docs/en/
+# sub-agents, read 27.11.2026). '' is no model of its own: CLAUDE_CODE_SUBAGENT_MODEL, else the main model. Explore runs
+# on the opus alias with some providers; web-fetch falls back to the main model where it cannot use haiku. fork is the
+# Agent tool's copy of the calling session.
+BUILTIN_AGENTS = {'general-purpose': ('',), 'explore': ('', 'opus'), 'plan': ('',), 'claude': ('',), 'fork': ('',),
+                  'statusline-setup': ('sonnet',), 'claude-code-guide': ('haiku',), 'web-fetch': ('haiku', '')}
+# Managed subagents: .claude/agents inside the managed settings folder (its path per system, from the managed settings
+# documentation; the agents subfolder is the subagent page's wording)
+MANAGED_AGENT_DIRS = ('/etc/claude-code/.claude/agents', '/Library/Application Support/ClaudeCode/.claude/agents')
+AGENT_SCAN_LIMIT = 5000  # definition files read for one call; a name not found within it is unknown, so it asks
+
+
+class _ScanLimit(Exception):
+    pass
 
 
 def agent_dirs(cwd):
-    """Folders Claude Code loads subagents from, most specific first: .claude/agents of the session folder and its
-    parents up to the repo root, the user's (CLAUDE_CONFIG_DIR, ~/.claude), then the kit's own role files."""
-    out, here = [], os.path.abspath(cwd or os.getcwd())
+    """Folders Claude Code loads subagent files from (each scanned with its subfolders): the managed folder, every
+    .claude/agents from the session folder up to the repo root, the user's (CLAUDE_CONFIG_DIR, ~/.claude), then the
+    kit's own role files. Plugin agents are found by plugin_agent_files."""
+    out, here = list(MANAGED_AGENT_DIRS), os.path.abspath(cwd or os.getcwd())
     while True:
         out.append(os.path.join(here, '.claude', 'agents'))
         parent = os.path.dirname(here)
@@ -3649,14 +3668,119 @@ def agent_dirs(cwd):
     return out
 
 
+def _md_files(folder, budget):
+    """[(path, [subfolder, ...])] for every .md file under folder, subfolders and linked folders included (each real
+    folder once). budget is a one-item list counting files read; past AGENT_SCAN_LIMIT the scan stops (_ScanLimit)."""
+    out, seen = [], set()
+    for root, dirs, files in os.walk(folder, followlinks=True):
+        real = os.path.realpath(root)
+        if real in seen:
+            dirs[:] = []
+            continue
+        seen.add(real)
+        dirs.sort()
+        rel = os.path.relpath(root, folder)
+        subs = [] if rel == '.' else rel.split(os.sep)
+        for name in sorted(files):
+            if name.lower().endswith('.md'):
+                budget[0] += 1
+                if budget[0] > AGENT_SCAN_LIMIT:
+                    raise _ScanLimit()
+                out.append((os.path.join(root, name), subs))
+    return out
+
+
+def plugin_roots():
+    """(plugin name, folder) for every installed Claude Code plugin: each installPath in installed_plugins.json and
+    every cache/<marketplace>/<plugin>/<version>/ folder, under CLAUDE_CODE_PLUGIN_CACHE_DIR, CLAUDE_CONFIG_DIR/plugins
+    and ~/.claude/plugins. The name is the one in the plugin's .claude-plugin/plugin.json, else its folder's."""
+    bases = []
+    for base in (os.environ.get('CLAUDE_CODE_PLUGIN_CACHE_DIR') or '',
+                 os.path.join(os.path.expanduser(os.environ.get('CLAUDE_CONFIG_DIR') or ''), 'plugins')
+                 if os.environ.get('CLAUDE_CONFIG_DIR') else '',
+                 os.path.join(common.HOME, '.claude', 'plugins')):
+        if base and os.path.expanduser(base) not in bases:
+            bases.append(os.path.expanduser(base))
+    found = []
+
+    def install_paths(value, depth=0):
+        if depth > 6:
+            return
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key == 'installPath' and isinstance(item, str):
+                    found.append((None, os.path.expanduser(item)))
+                else:
+                    install_paths(item, depth + 1)
+        elif isinstance(value, list):
+            for item in value:
+                install_paths(item, depth + 1)
+
+    for base in bases:
+        try:
+            with open(os.path.join(base, 'installed_plugins.json'), encoding='utf-8') as fh:
+                install_paths(json.load(fh))
+        except (OSError, ValueError):
+            pass
+        for version in sorted(glob.glob(os.path.join(glob.escape(os.path.join(base, 'cache')), '*', '*', '*'))):
+            if os.path.isdir(version):
+                found.append((os.path.basename(os.path.dirname(version)), version))
+    out, seen = [], set()
+    for folder_name, root in found:
+        real = os.path.realpath(root)
+        if real in seen or not os.path.isdir(root):
+            continue
+        seen.add(real)
+        manifest = _plugin_manifest(root)
+        name = str(manifest.get('name') or folder_name or os.path.basename(os.path.dirname(root))).strip()
+        out.append((name, root))
+    return out
+
+
+def _plugin_manifest(root):
+    try:
+        with open(os.path.join(root, '.claude-plugin', 'plugin.json'), encoding='utf-8') as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def plugin_agent_files(plugin, root, budget):
+    """[(scoped names, path)] for a plugin's agents: agents/ with its subfolders (plugin:sub:name) and the files its
+    plugin.json lists under "agents" (plugin:name). The name is the frontmatter name, else the file name; both
+    spellings count, so a definition is never missed over which one Claude Code uses."""
+    entries = [(path, subs) for path, subs in _md_files(os.path.join(root, 'agents'), budget)]
+    listed = _plugin_manifest(root).get('agents')
+    for rel in ([listed] if isinstance(listed, str) else listed if isinstance(listed, list) else []):
+        if not isinstance(rel, str):
+            continue
+        full = os.path.normpath(os.path.join(root, rel))
+        if os.path.isdir(full):
+            entries += _md_files(full, budget)
+        elif full.lower().endswith('.md'):
+            entries.append((full, []))
+    out = []
+    for path, subs in entries:
+        meta = agent_frontmatter(path)
+        stem = os.path.splitext(os.path.basename(path))[0]
+        names = set()
+        for leaf in {meta.get('name') or stem, stem}:
+            names.add(':'.join([plugin] + subs + [leaf]).lower())
+            names.add(':'.join([plugin, leaf]).lower())
+        out.append((names, path))
+    return out
+
+
 def agent_frontmatter(path):
-    """{key: value} from a subagent file's leading --- block."""
+    """{key: value} from a subagent file's leading --- block (a byte order mark and CRLF line ends allowed; quotes
+    and a trailing # comment dropped from a value)."""
     try:
         with open(path, encoding='utf-8', errors='replace') as fh:
             text = fh.read(16384)
     except OSError:
         return {}
-    lines = text.split('\n')
+    lines = text.lstrip('\ufeff').split('\n')
     if not lines or lines[0].strip() != '---':
         return {}
     meta = {}
@@ -3665,58 +3789,99 @@ def agent_frontmatter(path):
             break
         key, sep, value = line.partition(':')
         if sep and key.strip() and not key.startswith((' ', '\t')):
-            meta[key.strip().lower()] = value.strip().strip('"\'')
+            value = value.strip()
+            if value[:1] not in ('"', "'"):
+                value = re.split(r'\s#', value, maxsplit=1)[0]
+            meta[key.strip().lower()] = value.strip().strip('"\'').strip()
     return meta
 
 
-def agent_model(kind, cwd):
-    """The model line of the first subagent definition named kind (by its name: field, else its file name), or None
-    when no definition is found. Names are compared without case, so a near-miss resolves rather than slips."""
+def agent_definitions(kind, cwd):
+    """The model lines ('' for none) of every subagent definition that could be the one named kind: by its name:
+    field or its file name, in every folder Claude Code loads, subfolders included, and plugin agents for a
+    plugin:name; else the built-in agent of that name. None when nothing defines it (or the scan limit stops the
+    search): an unknown agent."""
     if not kind:
+        return list(BUILTIN_AGENTS['general-purpose'])  # Claude Code's default subagent
+    models, budget = [], [0]
+    try:
+        if ':' in kind:
+            plugin = kind.split(':', 1)[0]
+            for name, root in plugin_roots():
+                if name.lower() != plugin:
+                    continue
+                for names, path in plugin_agent_files(name, root, budget):
+                    if kind in names:
+                        models.append(agent_frontmatter(path).get('model', '').lower())
+        else:
+            for folder in agent_dirs(cwd):
+                for path, subs in _md_files(folder, budget):
+                    meta = agent_frontmatter(path)
+                    names = {(meta.get('name') or '').lower(), os.path.splitext(os.path.basename(path))[0].lower()}
+                    if kind in names:
+                        models.append(meta.get('model', '').lower())
+    except _ScanLimit:
         return None
-    for folder in agent_dirs(cwd):
-        for path in sorted(glob.glob(os.path.join(glob.escape(folder), '*.md'))):
-            meta = agent_frontmatter(path)
-            name = meta.get('name') or os.path.splitext(os.path.basename(path))[0]
-            if name.lower() == kind:
-                return meta.get('model', '').lower()
-    return None
+    if not models:  # a definition of the same name replaces the built-in agent (the kit's Explore.md does)
+        models = list(BUILTIN_AGENTS.get(kind, ()))
+    return models or None
+
+
+def agent_model(kind, cwd):
+    """The first model line among kind's definitions (see agent_definitions), or None when no definition is found."""
+    found = agent_definitions(kind, cwd)
+    return None if found is None else found[0]
+
+
+def main_model():
+    model = (os.environ.get('ANTHROPIC_MODEL') or '').strip().lower()
+    if model:
+        return model
+    settings = os.path.join(os.path.expanduser(os.environ.get('CLAUDE_CONFIG_DIR') or '') or
+                            os.path.join(common.HOME, '.claude'), 'settings.json')
+    try:
+        with open(settings, encoding='utf-8') as fh:
+            return str(json.load(fh).get('model') or '').strip().lower()
+    except (OSError, ValueError, AttributeError):
+        return ''
 
 
 def agent_models(tool_input, cwd):
-    """Every name the subagent's model goes by: the call's own model, else the definition's model line, else Claude
-    Code's subagent default (CLAUDE_CODE_SUBAGENT_MODEL); inherit is the main session's model; an alias also counts
-    under the id its ANTHROPIC_DEFAULT_*_MODEL mapping names."""
+    """Every name the subagent's model may go by, or None when the named agent has no definition anywhere. The call's
+    own model wins; else each definition that could be the one (agent_definitions) counts with its model line, else
+    Claude Code's subagent default (CLAUDE_CODE_SUBAGENT_MODEL); inherit is the main session's model; an alias also
+    counts under the id its ANTHROPIC_DEFAULT_*_MODEL mapping names."""
     model = str(tool_input.get('model') or '').strip().lower()
-    if not model:
-        model = agent_model(str(tool_input.get('subagent_type') or '').strip().lower(), cwd) or ''
-    if not model:
-        model = (os.environ.get('CLAUDE_CODE_SUBAGENT_MODEL') or '').strip().lower() or 'inherit'
-    if model == 'inherit':
-        model = (os.environ.get('ANTHROPIC_MODEL') or '').strip().lower()
-        if not model:
-            settings = os.path.join(os.path.expanduser(os.environ.get('CLAUDE_CONFIG_DIR') or '') or
-                                    os.path.join(common.HOME, '.claude'), 'settings.json')
-            try:
-                with open(settings, encoding='utf-8') as fh:
-                    model = str(json.load(fh).get('model') or '').strip().lower()
-            except (OSError, ValueError, AttributeError):
-                model = ''
-    names = [model]
-    for alias, var in ALIAS_ENV.items():
-        if alias in model and (os.environ.get(var) or '').strip():
-            names.append(os.environ[var].strip().lower())
-    return [n for n in names if n]
+    if model:
+        found = [model]
+    else:
+        found = agent_definitions(str(tool_input.get('subagent_type') or '').strip().lower(), cwd)
+        if found is None:
+            return None
+    names = []
+    for m in found:
+        m = m or (os.environ.get('CLAUDE_CODE_SUBAGENT_MODEL') or '').strip().lower() or 'inherit'
+        names.append(main_model() if m == 'inherit' else m)
+    for name in list(names):
+        for alias, var in ALIAS_ENV.items():
+            if alias in name and (os.environ.get(var) or '').strip():
+                names.append(os.environ[var].strip().lower())
+    return [n for n in dict.fromkeys(names) if n]
 
 
 def check_agent(tool_input, cwd=None):
     """Ask the user before a subagent runs on a gated model (config gated_models), including the advisor agent while its
-    model is gated. The model is the one the subagent will run on: the call's model, else the agent definition's
-    (project, user or kit), else Claude Code's default and alias mapping. Removing fable from gated_models lets the
-    advisor run without the prompt. The only "ask" in the guard."""
-    kind = str(tool_input.get('subagent_type') or '').lower()
-    models = agent_models(tool_input, cwd)
+    model is gated. The model is the one the subagent will run on: the call's model, else every definition that could
+    be the named agent (managed, project, user, plugin, kit or built-in, subfolders included), else Claude Code's
+    default and alias mapping. A named agent with no definition anywhere asks too: its model is unknown. Removing fable
+    from gated_models lets the advisor run without the prompt. The only "ask" in the guard."""
+    kind = str(tool_input.get('subagent_type') or '').strip().lower()
     gated = [g.lower() for g in _listed(common.config().get('gated_models'))]
+    if not gated:
+        return None
+    models = agent_models(tool_input, cwd)
+    if models is None:
+        return 'ask', MSG['agent_unknown'] % kind
     hit = next((g for g in gated if any(g in m for m in models)), None)
     if hit is None and kind in ('advisor', 'fable-advisor'):
         hit = next((g for g in gated if g in ADVISOR_MODEL), None)

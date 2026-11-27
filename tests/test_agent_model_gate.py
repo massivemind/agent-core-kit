@@ -60,7 +60,8 @@ class AgentModels(unittest.TestCase):
         agent_file(os.path.join(self.project, '.claude', 'agents'), 'quick', 'sonnet')
         self.assertIsNone(self.agent({'subagent_type': 'quick', 'prompt': 'x'}))
         self.assertIsNone(self.agent({'subagent_type': 'reviewer', 'model': 'sonnet', 'prompt': 'x'}, gated=('opus',)))
-        self.assertIsNone(self.agent({'subagent_type': '../../etc/passwd', 'prompt': 'x'}))
+        # a name, never a path: nothing is read outside the agent folders, and a name nothing defines asks
+        self.assertEqual(self.agent({'subagent_type': '../../etc/passwd', 'prompt': 'x'}), 'ask')
         self.assertIsNone(self.agent({'subagent_type': 'worker', 'prompt': 'x'}))
 
 
