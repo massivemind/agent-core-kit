@@ -3596,9 +3596,33 @@ def trash_rewrite(text):
     return TRASH + (' -f' if force else '') + ' --' + tail
 
 
+SQL_INPUT_DEPTH = 32  # nesting a SQL tool's input may have; deeper input is refused rather than skipped
+
+
+def sql_strings(value, depth=0):
+    """Every string in a SQL tool's input: values and keys, through nested objects and lists."""
+    if depth > SQL_INPUT_DEPTH:
+        raise TooDeep()
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield str(key)
+            yield from sql_strings(item, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from sql_strings(item, depth + 1)
+
+
 def check_sql_tool(tool_input):
-    sql = ' '.join(str(tool_input.get(k) or '') for k in ('query', 'sql', 'statement', 'migration'))
-    return ('deny', MSG['sql']) if DESTRUCTIVE_SQL.search(sql) else None
+    """A matched SQL MCP tool is judged on every string field of its input, nested ones included: connectors name
+    their SQL field differently (query, sql, statements, params.query, ...), and a schema change must not hide it."""
+    try:
+        if any(DESTRUCTIVE_SQL.search(s) for s in sql_strings(tool_input)):
+            return 'deny', MSG['sql']
+    except TooDeep:
+        return 'deny', MSG['deep']
+    return None
 
 
 ADVISOR_MODEL = 'fable'  # claude/agents/advisor.md

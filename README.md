@@ -165,7 +165,7 @@ A PreToolUse hook parses every shell command (quotes, pipes, `bash -c`, heredocs
 | `git worktree remove` or a real `prune`, `mv` on a worktree | The `worktree` skill: `git worktree move` into `_archive/`. |
 | `rm -r` outside build folders and temp | `bin/trash.py <paths>`: dated `_to_delete/`, a manifest, `--restore`. A lone `rm -r` of plain literal paths is rewritten to it; anything with shell syntax in it is denied instead. |
 | `find -delete`, `find -exec rm`, bulk or pattern moves out of a repo | List the matches, show them to the user, then `bin/trash.py --approved`. |
-| `DROP`, `TRUNCATE`, `ALTER ... DROP COLUMN` in SQL clients, heredocs and SQL MCP tools | Rename to `_to_delete_<date>_<name>`. |
+| `DROP`, `TRUNCATE`, `ALTER ... DROP COLUMN` in SQL clients, heredocs and SQL MCP tools (every string of the tool's input, nested fields included) | Rename to `_to_delete_<date>_<name>`. |
 | Reading `.env` files (cat, grep, rg, awk, sed, source, cp, globs like `.env*`) | Read `.env.example` or check variable names. |
 | Writes, deletes and moves in `protected_dirs`, or of a parent of a protected path entry | Prove the change on a scratch copy; the user decides. |
 | Schema changes to a `protected_supabase` project outside `scripts/deploy` | Use the repo's deploy script. |
