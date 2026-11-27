@@ -357,8 +357,8 @@ def put_bytes(data, dst, exe=False, mine_file=True, mode=None, original=False):
             if mine_file:
                 state()['files'][dst] = new
             return 'same'
-        if not mine_file or state()['files'].get(dst) != cur:
-            BACKUP.save(dst, label)
+        if not mine_file or state()['files'].get(dst) != cur or os.environ.get('AGENT_CORE_VERSION_SNAPSHOT') == '1':
+            BACKUP.save(dst, label)  # an update's sync also keeps the kit's own previous copy: the version snapshot
         if original and not generated_by_kit(dst):
             note_original(shown, new)
         status = 'updated'

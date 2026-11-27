@@ -16,6 +16,7 @@ Install:
 ```
 git clone <repo-url> ~/agent-core-kit
 cd ~/agent-core-kit
+git checkout <release tag>      # or a commit you have read; never run an unchecked moving main
 bash install.sh
 claude
 /setup
@@ -96,6 +97,7 @@ Some skills load on their own when the task matches: `explain-codebase`, `verify
 | `pr_review.py`, `claude-review.sh` | The two PR reviews and the read-only Claude review. |
 | `lane.sh` | Marks a worktree as one tool's lane. |
 | `codex_scratch.py` | A throwaway Codex home for tests. It copies no credential file (sign the scratch home in on its own with `CODEX_HOME=<dir>/codex-home codex login`) and passes only an allowlist of environment variables, listed in its header: no tokens, keys or agent sockets. Scratch runs count against your Codex plan. |
+| `update.py` | What `install.sh --update` and `--rollback` run: a verified update to a release tag or confirmed commit, and going back. |
 | `build.py`, `git_hooks.py`, `precommit.py` | What `install.sh` drives: builds, installs, checks, and the instruction-file pre-commit hook. |
 
 ## Model routing
@@ -235,10 +237,21 @@ Hooks capture corrections in both tools without being asked. `/learn review` min
 ## Updating
 
 ```
-cd ~/agent-core-kit
-git pull
-bash install.sh --sync
+bash ~/agent-core-kit/install.sh --update v1.4.0        # a release tag, or a full 40-character commit id
 ```
+
+`--update` never runs a moving `main`. It fetches `origin`, refuses a branch name, resolves the tag or commit, says
+whether a tag's signature checks out, and prints the new commits and the full diff of every file the installer
+manages (`install.sh`, `bin/`, `claude/`, `adapters/`, `skills/`, `templates/`, `vendor/`, `tools/`). Nothing changes
+until you confirm that exact commit: type its first 12 characters at the prompt, or rerun with
+`--confirm <full commit id>`. Then it records the version snapshot (the commit installed before and the new one) in
+`local/versions.json`, checks the commit out (detached) and runs that version's `install.sh --sync`, whose backup
+(`local/backups/<timestamp>-update/`) holds every installed file it replaced, the kit's own unchanged copies included.
+If the sync fails, it rolls itself back and the previous commit is checked out again.
+
+`bash ~/agent-core-kit/install.sh --rollback` checks out the version installed before the last update and syncs it;
+`--restore <timestamp>-update` puts back the exact files that update replaced. The kit folder must have no changes to
+tracked files; `local/` and `build/` are ignored.
 
 `--sync` rebuilds the generated files and copies the kit's agents, skills and hooks. It leaves your rulebook and config alone; it only updates `local/install-state.json` and, once, `local/.gitignore`. `bash install.sh --check` lists any drift between the kit and what is installed.
 

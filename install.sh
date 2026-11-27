@@ -4,6 +4,10 @@
 #   bash install.sh                    first install; when the kit is already installed, the same as --sync
 #   bash install.sh --sync             rebuild and copy rules, subagents, skills and hooks; refresh git pre-commit hooks
 #   bash install.sh --check            show drift between this kit (plus your local/ folder) and what is installed
+#   bash install.sh --update <tag|commit> [--confirm <commit>]
+#                                      fetch, refuse a branch, show the diff of every managed file, and only after you
+#                                      confirm that exact commit check it out and sync it (bin/update.py)
+#   bash install.sh --rollback         go back to the kit version installed before the last --update
 #   bash install.sh --restore <name>   put a backup from local/backups/ back
 #   bash install.sh --uninstall        take the kit out of both tools and put back what the install changed (your own
 #                                      CLAUDE.md, settings values, ...); the kit's files move into a backup, nothing is deleted
@@ -55,7 +59,7 @@ die() { echo "agent-core: $*" >&2; exit 1; }
 warn() { echo "warning: $*" >&2; }
 
 usage() {
-  sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 preflight() {
@@ -107,7 +111,7 @@ ensure_local() {
     echo "       created $(tilde "$LOCAL")/config.json"
   fi
   if [ ! -f "$LOCAL/.gitignore" ]; then
-    printf '%s\n' "# backups can hold copies of settings.json, which may contain tokens" "backups/" "install-state.json" \
+    printf '%s\n' "# backups can hold copies of settings.json, which may contain tokens" "backups/" "install-state.json" "versions.json" \
       "learning/inbox/" "learning/review/" "learning/.state.json" "learning/.notice_state.json" "learning/hook-errors.log" ".DS_Store" "__pycache__/" \
       >"$LOCAL/.gitignore"
   elif ! grep -qx 'install-state.json' "$LOCAL/.gitignore"; then
@@ -151,7 +155,7 @@ git_hooks() {
 }
 
 new_backup_dir() {
-  BK="$LOCAL/backups/$(date +%Y%m%d-%H%M%S)"
+  BK="$LOCAL/backups/$(date +%Y%m%d-%H%M%S)${AGENT_CORE_BACKUP_SUFFIX:-}"
   export AGENT_CORE_BACKUP="$BK"
 }
 
@@ -239,7 +243,7 @@ Next:
   2. Run /setup. It asks a few questions and writes your rules and config into $(tilde "$LOCAL").
   3. Codex: run codex, type /hooks, and trust the new hooks once.
 
-Update later:   cd $KIT_T && git pull && bash install.sh --sync
+Update later:   bash $KIT_T/install.sh --update <release tag or commit>   (shows the diff; you confirm the commit)
 Check drift:    bash $KIT_T/install.sh --check
 MSG
   if [ -d "$BK" ]; then
@@ -332,6 +336,16 @@ case "${1:-}" in
     preflight quiet
     check_install
     ;;
+  --update)
+    preflight quiet
+    is_installed || die "the kit is not installed here yet. Run: bash $KIT_T/install.sh"
+    shift
+    exec "$PY" "$CORE/bin/update.py" update "$@"
+    ;;
+  --rollback)
+    preflight quiet
+    exec "$PY" "$CORE/bin/update.py" rollback
+    ;;
   --restore)
     preflight quiet
     restore "${2:-}"
@@ -344,6 +358,6 @@ case "${1:-}" in
     usage
     ;;
   *)
-    die "unknown option $1 (use --sync, --check, --restore <name>, --uninstall or --clean-slate)"
+    die "unknown option $1 (use --sync, --check, --update <tag|commit>, --rollback, --restore <name>, --uninstall or --clean-slate)"
     ;;
 esac
