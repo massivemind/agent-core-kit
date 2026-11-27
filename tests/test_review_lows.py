@@ -58,6 +58,16 @@ class AdapterTimeout(unittest.TestCase):
             self.assertLess(adapter, given[mode], mode)
             self.assertGreater(adapter, guard.ANALYSIS_BUDGET, mode)
 
+    def test_the_patch_deadline_counts_from_the_hook_start_not_the_import(self):
+        import codex_hook
+        from unittest import mock
+        body = '*** Begin Patch\n*** Add File: src/a.py\n+x = 1\n*** End Patch'
+        data = {'tool_name': 'apply_patch', 'cwd': tempfile.gettempdir(), 'tool_input': {'command': body}}
+        with mock.patch.object(codex_hook, 'STARTED', None):  # imported long ago, called now: a full budget
+            self.assertEqual(codex_hook.pre_patch(data), '')
+        with mock.patch.object(codex_hook, 'STARTED', time.monotonic() - 60):  # a hook started a minute ago
+            self.assertEqual(decision(json.loads(codex_hook.pre_patch(data))), 'deny')
+
     def test_a_guard_that_hangs_is_denied_before_codex_would_kill_the_adapter(self):
         tmp = tempfile.mkdtemp(prefix='akit-slow-')
         self.addCleanup(shutil.rmtree, tmp, True)

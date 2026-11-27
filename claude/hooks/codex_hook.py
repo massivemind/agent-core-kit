@@ -29,7 +29,7 @@ import subprocess
 import sys
 import time
 
-STARTED = time.monotonic()
+STARTED = None  # set by main(): when this hook process began, which Codex's hook timeout counts from
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -60,10 +60,12 @@ class GuardFailed(Exception):
     pass
 
 
-def time_left(mode):
-    """Seconds this adapter may still spend: Codex's hook timeout for mode, less the margin it keeps to print a deny."""
+def time_left(mode, since=None):
+    """Seconds this adapter may still spend: Codex's hook timeout for mode, less the margin it keeps to print a deny,
+    counted from since (else from the hook process's start, else from now: a caller that imports this module)."""
     limit = common.CODEX_HOOK_TIMEOUTS.get(mode, 10) - common.CODEX_ADAPTER_MARGIN
-    return limit - (time.monotonic() - STARTED)
+    start = since if since is not None else STARTED if STARTED is not None else time.monotonic()
+    return limit - (time.monotonic() - start)
 
 
 def run(script, payload, extra_env=None, guard=False, mode=''):
@@ -224,6 +226,7 @@ def pre_patch(data):
         import budget  # in-process: a patch of many files costs one hook process, not one per file
     except BaseException as exc:  # a broken or missing budget.py must not let the patch through
         raise GuardFailed('budget.py could not be loaded: %r' % (exc,))
+    since = STARTED if STARTED is not None else time.monotonic()
     tool_input = data.get('tool_input') or {}
     if not isinstance(tool_input, dict):
         return deny(UNREADABLE_PATCH % 'tool_input is not an object')
@@ -250,7 +253,7 @@ def pre_patch(data):
         if any(p and _protected(p, cwd) for p in (path, source)):
             return deny(common.PROTECTED_MSG % common.user())
     for op, path, hunks, source in files:
-        if time_left('pre-patch') <= 0:
+        if time_left('pre-patch', since) <= 0:
             return deny('This patch is too big to check within the hook time limit, so it is denied. Split it into '
                         'smaller patches.')
         if op == 'Delete':
@@ -316,6 +319,8 @@ def prompt(data):
 
 
 def main():
+    global STARTED
+    STARTED = time.monotonic()
     mode = sys.argv[1] if len(sys.argv) > 1 else ''
     limit = common.MAX_GUARD_INPUT if mode == 'pre-bash' else common.MAX_HOOK_INPUT
     try:
