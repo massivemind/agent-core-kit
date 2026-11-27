@@ -1,12 +1,13 @@
 """An agent or skill the kit no longer ships is not left silently active: --sync names it and --check reports it as
 drift until the user confirms with --sync --archive-removed, which moves it into the run's backup (restorable)."""
+import json
 import os
 import shutil
 import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_install import Sandbox  # noqa: E402
+from test_install import Sandbox, read  # noqa: E402
 
 SKILL, AGENT = 'recover-background-work', 'researcher.md'
 
@@ -51,6 +52,21 @@ class Removed(Sandbox):
         self.ok('--sync', '--archive-removed')
         self.assertTrue(os.path.isfile(own))
         self.assertTrue(os.path.isfile(os.path.join(self.claude, 'agents', 'my-agent.md')))
+
+    def test_a_manifest_entry_that_leaves_its_folder_is_refused(self):
+        self.ok()
+        agents = os.path.join(self.claude, 'agents')
+        manifest = os.path.join(agents, '.agent-core-manifest.json')
+        data = json.loads(read(manifest))
+        data['managed'].append('../keep-me.md')
+        with open(manifest, 'w') as fh:
+            json.dump(data, fh)
+        outside = os.path.join(self.claude, 'keep-me.md')
+        with open(outside, 'w') as fh:
+            fh.write('mine\n')
+        out = self.ok('--sync', '--archive-removed')
+        self.assertTrue(os.path.isfile(outside), 'a file outside agents/ was archived')
+        self.assertIn('refused entry', out.stdout)
 
 
 if __name__ == '__main__':

@@ -27,6 +27,9 @@ import os
 import re
 import subprocess
 import sys
+import time
+
+STARTED = time.monotonic()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -57,11 +60,18 @@ class GuardFailed(Exception):
     pass
 
 
-def run(script, payload, extra_env=None, guard=False):
+def time_left(mode):
+    """Seconds this adapter may still spend: Codex's hook timeout for mode, less the margin it keeps to print a deny."""
+    limit = common.CODEX_HOOK_TIMEOUTS.get(mode, 10) - common.CODEX_ADAPTER_MARGIN
+    return limit - (time.monotonic() - STARTED)
+
+
+def run(script, payload, extra_env=None, guard=False, mode=''):
     """The script's decision (stdout). guard=True: a script that exits non-zero without a decision raises GuardFailed,
-    so the caller denies instead of reading the silence as an allow."""
+    so the caller denies instead of reading the silence as an allow. The script is stopped before Codex's own hook
+    timeout for mode would kill the adapter (subprocess.TimeoutExpired: a guard mode denies)."""
     out = subprocess.run([sys.executable, os.path.join(HERE, script)], input=json.dumps(payload), capture_output=True,
-                         text=True, timeout=20, env=dict(os.environ, **(extra_env or {})))
+                         text=True, timeout=max(0.5, time_left(mode)), env=dict(os.environ, **(extra_env or {})))
     if guard and out.returncode != 0 and not out.stdout.strip():
         raise GuardFailed('%s exited %d without a decision: %s' % (script, out.returncode, out.stderr.strip()[-300:]))
     return out.stdout.strip()
@@ -240,6 +250,9 @@ def pre_patch(data):
         if any(p and _protected(p, cwd) for p in (path, source)):
             return deny(common.PROTECTED_MSG % common.user())
     for op, path, hunks, source in files:
+        if time_left('pre-patch') <= 0:
+            return deny('This patch is too big to check within the hook time limit, so it is denied. Split it into '
+                        'smaller patches.')
         if op == 'Delete':
             continue
         full = os.path.join(cwd, os.path.expanduser(path))
@@ -299,7 +312,7 @@ def prompt(data):
     text = common.codex_user_text(str(data.get('prompt') or ''))
     if not text:
         return ''
-    return run('capture.py', dict(data, prompt=text), {'AGENT_CORE_TOOL': 'codex'})
+    return run('capture.py', dict(data, prompt=text), {'AGENT_CORE_TOOL': 'codex'}, mode='prompt')
 
 
 def main():
@@ -317,13 +330,14 @@ def main():
         return
     try:
         if mode == 'pre-bash':
-            out = run('guard.py', data, {'AGENT_CORE_TOOL': 'codex'}, guard=True) if data.get('tool_name') == 'Bash' else ''
+            out = run('guard.py', data, {'AGENT_CORE_TOOL': 'codex'}, guard=True, mode=mode) \
+                if data.get('tool_name') == 'Bash' else ''
         elif mode == 'pre-patch':
             out = pre_patch(data) if data.get('tool_name') == 'apply_patch' else ''
         elif mode == 'stop':
             out = stop(data)
         elif mode == 'session-start':
-            out = run('session_start.py', data)
+            out = run('session_start.py', data, mode=mode)
         elif mode == 'prompt':
             out = prompt(data)
         else:
@@ -333,7 +347,9 @@ def main():
     except Exception as exc:
         common.log_error('codex_hook ' + mode, exc)
         if mode in GUARDED:
-            print(deny('The guard could not check this call, so it is denied. See the hook error log.'))
+            print(deny('The guard could not check this call, so it is denied. See the hook error log (%s). To get going '
+                       'again, fix the Python the hook runs, or remove the kit\'s hooks with: bash install.sh --uninstall '
+                       'in the agent-core-kit folder.' % common.tilde(common.ERRLOG)))
 
 
 if __name__ == '__main__':

@@ -540,11 +540,12 @@ def codex_rules():
 
 
 def codex_hooks():
-    def hook(mode, timeout=10):
-        return {'type': 'command', 'command': '%s %s %s' % (HOOK_PYTHON, CODEX_HOOK_SCRIPT, mode), 'timeout': timeout}
+    def hook(mode):
+        return {'type': 'command', 'command': '%s %s %s' % (HOOK_PYTHON, CODEX_HOOK_SCRIPT, mode),
+                'timeout': common.CODEX_HOOK_TIMEOUTS[mode]}
     return {'PreToolUse': [{'matcher': '^Bash$', 'hooks': [hook('pre-bash')]},
                            {'matcher': '^apply_patch$', 'hooks': [hook('pre-patch')]}],
-            'SessionStart': [{'matcher': '^startup$', 'hooks': [hook('session-start', 15)]}],
+            'SessionStart': [{'matcher': '^startup$', 'hooks': [hook('session-start')]}],
             'UserPromptSubmit': [{'hooks': [hook('prompt')]}],
             'Stop': [{'hooks': [hook('stop')]}]}
 
@@ -746,12 +747,29 @@ def manifest_path(dest):
     return os.path.join(dest, MANIFEST)
 
 
+_REFUSED_ENTRIES = set()
+
+
+def plain_name(entry):
+    """A manifest entry names one file or folder directly inside its folder: no separator, no . or .., not absolute."""
+    return (isinstance(entry, str) and entry not in ('', '.', '..') and '/' not in entry and os.sep not in entry
+            and '\\' not in entry and '\x00' not in entry and not os.path.isabs(entry))
+
+
 def read_manifest(dest):
+    """The names the kit manages in dest. An entry that is not a plain name (a path with / or ..) is refused and
+    named once: sync, --archive-removed and --uninstall never reach outside dest through it."""
     try:
         with open(manifest_path(dest), encoding='utf-8') as fh:
-            return list(json.load(fh).get('managed') or [])
+            listed = list(json.load(fh).get('managed') or [])
     except Exception:
         return []
+    for entry in listed:
+        if not plain_name(entry) and (dest, repr(entry)) not in _REFUSED_ENTRIES:
+            _REFUSED_ENTRIES.add((dest, repr(entry)))
+            print('manifest: refused entry %r in %s: not a plain file or folder name, so nothing is done with it'
+                  % (entry, common.tilde(manifest_path(dest))))
+    return [entry for entry in listed if plain_name(entry)]
 
 
 def same_tree(a, b):
@@ -1376,9 +1394,28 @@ def validate():
 
 # ---------------------------------------------------------------- the install journal: roll a failed install back
 
+def _in_place(e, jdir):
+    """True when the journal entry's path is already as the journal recorded it, so putting it back changes nothing."""
+    path, kind = e.get('path'), e.get('kind')
+    if kind == 'move':
+        return os.path.lexists(e['src']) and not os.path.lexists(e['dst'])
+    if kind == 'file':
+        if os.path.islink(path) or not os.path.isfile(path):
+            return False
+        with open(os.path.join(jdir, 'files', e['copy']), 'rb') as fh, open(path, 'rb') as cur:
+            same = fh.read() == cur.read()
+        return same and (os.stat(path).st_mode & 0o7777) == e.get('mode', 0o644)
+    if kind == 'link':
+        return os.path.islink(path) and os.readlink(path) == e['target']
+    if kind == 'absent':
+        return not os.path.lexists(path)
+    return True  # 'dir': a folder that was there is left as it is
+
+
 def rollback(jdir):
     """Put back everything the journal recorded, newest first: file contents and modes, symlinks, moves, and the files
-    and folders the failed run created. Returns the number of paths that could not be put back."""
+    and folders the failed run created. A path already as it was is left untouched (so a read-only folder whose files
+    never changed needs no write). Returns the number of paths that still differ from the journal."""
     os.environ.pop('AGENT_CORE_JOURNAL', None)  # putting files back must not journal them again
     entries = []
     try:
@@ -1386,9 +1423,14 @@ def rollback(jdir):
             entries = [json.loads(line) for line in fh if line.strip()]
     except OSError:
         pass
-    failed, kept = 0, []
+    failed, undone, kept = 0, 0, []
     for e in reversed(entries):
         path, kind = e.get('path'), e.get('kind')
+        try:
+            if _in_place(e, jdir):
+                continue
+        except (OSError, KeyError, ValueError):
+            pass  # cannot tell: try to put it back
         try:
             if kind == 'move':
                 if os.path.lexists(e['dst']) and not os.path.lexists(e['src']):
@@ -1406,10 +1448,9 @@ def rollback(jdir):
                 os.chmod(tmp, e.get('mode', 0o644))
                 os.replace(tmp, path)
             elif kind == 'link':
-                if not (os.path.islink(path) and os.readlink(path) == e['target']):
-                    if os.path.islink(path) or os.path.isfile(path):
-                        os.unlink(path)
-                    os.symlink(e['target'], path)
+                if os.path.islink(path) or os.path.isfile(path):
+                    os.unlink(path)
+                os.symlink(e['target'], path)
             elif kind == 'absent':
                 if os.path.islink(path) or os.path.isfile(path):
                     os.unlink(path)
@@ -1418,13 +1459,17 @@ def rollback(jdir):
                         os.rmdir(path)
                     except OSError:
                         kept.append(path)  # holds files this run did not write (a CLI's cache, another process)
+                        continue
+            undone += 1
         except (OSError, KeyError, ValueError) as exc:
             failed += 1
             print('rollback: could not put back %s: %s' % (common.tilde(str(path)), exc), file=sys.stderr)
     for path in kept:
         print('rollback: left %s, which holds files this install did not record' % common.tilde(path), file=sys.stderr)
-    print('rollback: %d change(s) undone%s' % (len(entries) - failed, ', %d failed; the journal stays in %s'
-                                               % (failed, common.tilde(jdir)) if failed else ''), file=sys.stderr)
+    print('rollback: %d change(s) undone, %d already as they were%s'
+          % (undone, len(entries) - undone - failed - len(kept),
+             ', %d could not be put back; the journal stays in %s' % (failed, common.tilde(jdir)) if failed else ''),
+          file=sys.stderr)
     if not failed:
         shutil.rmtree(jdir, ignore_errors=True)
     return failed

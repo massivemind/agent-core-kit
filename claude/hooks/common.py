@@ -210,6 +210,10 @@ def protected_re():
 
 MALFORMED_INPUT = 'The hook input is not valid JSON, so this call cannot be checked; it is denied.'
 TOO_LARGE_INPUT = 'The hook input is too large to check (over %d MiB), so this call is denied.'
+# Seconds Codex gives each agent-core hook (bin/build.py writes them into hooks.json). The adapter stops its own work
+# CODEX_ADAPTER_MARGIN seconds earlier, so a slow guard ends in a deny the adapter prints, not in Codex's kill.
+CODEX_HOOK_TIMEOUTS = {'pre-bash': 10, 'pre-patch': 10, 'session-start': 15, 'prompt': 10, 'stop': 10}
+CODEX_ADAPTER_MARGIN = 1.5
 MAX_HOOK_INPUT = 16 * 2 ** 20  # bytes of hook JSON read before parsing (file writes and patches carry content)
 MAX_GUARD_INPUT = 2 * 2 ** 20  # the shell, agent and SQL guard (a command over 200,000 characters is refused anyway)
 

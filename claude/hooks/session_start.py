@@ -114,8 +114,8 @@ def main():
                 print('- ' + note)
             if os.path.isdir(common.LOCAL):  # never create local/ ahead of the installer
                 try:
-                    os.makedirs(common.LEARN, exist_ok=True)
-                    with open(NOTICE_STATE, 'w', encoding='utf-8') as fh:
+                    common.private_dir(common.LEARN)  # 0700 folder, 0600 file, whatever the umask
+                    with common.private_open(NOTICE_STATE, 'w') as fh:
                         json.dump(seen, fh)
                 except Exception:
                     pass

@@ -91,6 +91,44 @@ class Update(Sandbox):
         self.assertIn('--rollback', updating)
         self.assertNotIn('git pull', updating)
 
+    def test_a_commit_only_in_the_local_object_store_is_refused(self):
+        self.git(self.kit, 'checkout', '-q', '-b', 'local-only')
+        with open(os.path.join(self.kit, 'README.md'), 'a') as fh:
+            fh.write('\nlocal only\n')
+        self.git(self.kit, 'commit', '-q', '-am', 'local only')
+        local_only = self.git(self.kit, 'rev-parse', 'HEAD')
+        self.git(self.kit, 'checkout', '-q', 'main')
+        out = self.install('--update', local_only, '--confirm', local_only)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn('not on any origin branch or tag', out.stdout)
+        self.assertEqual(self.git(self.kit, 'rev-parse', 'HEAD'), self.v1)
+
+    def test_a_tag_that_moved_upstream_says_so(self):
+        upstream = os.path.join(self.tmp, 'upstream')
+        self.git(upstream, 'tag', '-f', 'v1', self.v2)
+        self.git(upstream, 'push', '-q', '-f', 'origin', 'refs/tags/v1')
+        out = self.install('--update', 'v1')
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn('moved upstream', out.stdout)
+        out = self.install('--update', 'v2', '--confirm', self.v2)  # other updates still work
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_a_fetch_failure_names_its_reason(self):
+        self.git(self.kit, 'remote', 'set-url', 'origin', os.path.join(self.tmp, 'no-such-origin.git'))
+        out = self.install('--update', 'v2', '--confirm', self.v2)
+        self.assertNotEqual(out.returncode, 0)
+        line = next(l for l in out.stdout.splitlines() if 'could not fetch origin' in l)
+        self.assertGreater(len(line.split('could not fetch origin:', 1)[1].strip(' .')), 10, line)
+        self.assertEqual(self.git(self.kit, 'rev-parse', 'HEAD'), self.v1)
+
+    def test_a_versions_row_without_from_stops_the_rollback_cleanly(self):
+        with open(os.path.join(self.local, 'versions.json'), 'w') as fh:
+            json.dump([{'to': self.v1, 'ref': 'v1'}], fh)
+        out = self.install('--rollback')
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertNotIn('Traceback', out.stdout + out.stderr)
+        self.assertIn('"from"', out.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

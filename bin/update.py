@@ -2,7 +2,9 @@
 """Verified kit updates and their rollback. install.sh --update and --rollback run this.
 
   update.py update <tag|commit> [--confirm <commit>]
-      Fetch origin, resolve the ref and refuse a branch (a moving ref). Show the commits and the full diff of every
+      Fetch origin (its branches and its tags into refs/agent-core/origin-tags/, so a tag that moved upstream never
+      clobbers or hides yours), resolve the ref and refuse a branch (a moving ref), a tag that is not on origin or
+      points elsewhere there, and a commit no origin branch or tag contains. Show the commits and the full diff of every
       file the installer manages, then change nothing until the exact commit is confirmed: --confirm <full commit id>,
       or typed at the prompt when stdin is a terminal. Then record the version snapshot (the commit installed now and
       the new one) in local/versions.json, check out the new commit (detached) and run its own install.sh --sync. If
@@ -29,6 +31,7 @@ import common  # noqa: E402
 MANAGED = ('install.sh', 'bin', 'claude', 'adapters', 'skills', 'templates', 'config.example.json', 'vendor', 'tools')
 VERSIONS = os.path.join(common.LOCAL, 'versions.json')
 FULL_SHA = re.compile(r'^[0-9a-f]{40}$')
+REMOTE_TAGS = 'refs/agent-core/origin-tags/'  # origin's tags as fetched, apart from the local ones
 
 
 def git(*args, check=True):
@@ -42,28 +45,62 @@ def head():
     return git('rev-parse', 'HEAD').stdout.strip()
 
 
+def fetch():
+    """Fetch origin's branches and tags. RuntimeError, with git's own reason, when there is no origin or it fails."""
+    if 'origin' not in git('remote', check=False).stdout.split():
+        raise RuntimeError('the kit checkout has no origin remote, so the commit cannot be checked against it')
+    out = git('fetch', '--no-tags', '--prune', 'origin', '+refs/heads/*:refs/remotes/origin/*',
+              '+refs/tags/*:' + REMOTE_TAGS + '*', check=False)
+    if out.returncode:
+        reason = ' '.join((out.stderr or out.stdout).split())[:400] or 'git exited %d without a message' % out.returncode
+        raise RuntimeError('could not fetch origin: %s' % reason)
+
+
+def commit_of(ref):
+    return git('rev-parse', '--verify', '--quiet', ref + '^{commit}', check=False).stdout.strip()
+
+
+def on_origin(commit):
+    """True when a fetched origin branch or tag contains commit."""
+    out = git('for-each-ref', '--count=1', '--contains', commit, '--format=%(refname)', 'refs/remotes/origin',
+              REMOTE_TAGS.rstrip('/'), check=False)
+    return out.returncode == 0 and bool(out.stdout.strip())
+
+
 def resolve(ref):
-    """(commit, kind) for a tag or a full commit id; a branch, or anything else that can move, is refused."""
+    """(commit, kind) for a tag origin has or a full commit id an origin branch or tag contains; a branch, or anything
+    else that can move, is refused. Call fetch() first."""
     if not ref or ref.startswith('-'):
         raise RuntimeError('name a release tag or a full 40-character commit id')
-    is_tag = git('show-ref', '--verify', '--quiet', 'refs/tags/' + ref, check=False).returncode == 0
+    remote_tag = commit_of(REMOTE_TAGS + ref) if not FULL_SHA.match(ref) else ''
+    local_tag = commit_of('refs/tags/' + ref) if not FULL_SHA.match(ref) else ''
     is_branch = any(git('show-ref', '--verify', '--quiet', prefix + ref, check=False).returncode == 0
                     for prefix in ('refs/heads/', 'refs/remotes/origin/'))
-    if is_branch and not is_tag:
+    if is_branch and not remote_tag:
         raise RuntimeError('%s is a branch, which moves; an update runs only a release tag or a full commit id you '
                            'have checked' % ref)
-    if not is_tag and not FULL_SHA.match(ref):
+    if remote_tag:
+        if local_tag and local_tag != remote_tag:
+            raise RuntimeError('tag %s is %s here but %s on origin: it moved upstream. Check which one you mean, then '
+                               'update to its full commit id' % (ref, local_tag, remote_tag))
+        return remote_tag, 'tag'
+    if local_tag:
+        raise RuntimeError('tag %s exists only in this checkout, not on origin, so it cannot be checked' % ref)
+    if not FULL_SHA.match(ref):
         raise RuntimeError('%s is neither a release tag nor a full 40-character commit id' % ref)
-    commit = git('rev-parse', '--verify', '--quiet', ref + '^{commit}', check=False).stdout.strip()
+    commit = commit_of(ref)
     if not commit:
         raise RuntimeError('%s is not a commit in this checkout (after fetching origin)' % ref)
-    return commit, 'tag' if is_tag else 'commit'
+    if not on_origin(commit):
+        raise RuntimeError('%s is not on any origin branch or tag (it exists only here), so it cannot be checked' % ref)
+    return commit, 'commit'
 
 
 def signature(ref, kind):
     if kind != 'tag':
         return 'a pinned commit id (no signature to check)'
-    out = git('verify-tag', ref, check=False)
+    tag = git('rev-parse', '--verify', '--quiet', REMOTE_TAGS + ref, check=False).stdout.strip()
+    out = git('verify-tag', tag or ref, check=False)
     if out.returncode == 0:
         return 'tag %s has a good signature' % ref
     return 'tag %s is not signed, or its signature cannot be checked here' % ref
@@ -76,6 +113,11 @@ def read_versions():
         return data if isinstance(data, list) else []
     except (OSError, ValueError):
         return []
+
+
+def usable(row):
+    """A versions row a rollback can act on: the commit before the update (from) and the one it installed (to)."""
+    return isinstance(row, dict) and all(isinstance(row.get(k), str) and FULL_SHA.match(row[k]) for k in ('from', 'to'))
 
 
 def write_versions(rows):
@@ -119,9 +161,8 @@ def update(ref, given=None):
     if not clean_tree():
         print('update: the kit checkout has changes to tracked files; commit or stash them first. Nothing changed.')
         return 1
-    if git('remote', check=False).stdout.split():
-        git('fetch', '--quiet', '--tags', 'origin')
     try:
+        fetch()
         commit, kind = resolve(ref)
     except RuntimeError as exc:
         print('update: %s. Nothing changed.' % exc)
@@ -165,6 +206,10 @@ def rollback():
         print('rollback: the kit checkout has changes to tracked files; commit or stash them first. Nothing changed.')
         return 1
     last = rows[-1]
+    if not usable(last):
+        print('rollback: the last row of %s does not name both commits ("from" and "to" as full commit ids), so there '
+              'is nothing safe to go back to. Nothing changed.' % common.tilde(VERSIONS))
+        return 1
     current = head()
     if current != last['to']:
         print('rollback: the kit is at %s, not at %s that the last update installed. Nothing changed.'

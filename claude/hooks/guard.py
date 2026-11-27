@@ -3604,29 +3604,34 @@ def trash_rewrite(text):
 SQL_INPUT_DEPTH = 32  # nesting a SQL tool's input may have; deeper input is refused rather than skipped
 
 
-def sql_strings(value, depth=0):
-    """Every string in a SQL tool's input: values and keys, through nested objects and lists."""
+def sql_strings(value, depth=0, keys=True):
+    """Every string in a SQL tool's input: values (and keys, unless keys=False), through nested objects and lists."""
     if depth > SQL_INPUT_DEPTH:
         raise TooDeep()
     if isinstance(value, str):
         yield value
     elif isinstance(value, dict):
         for key, item in value.items():
-            yield str(key)
-            yield from sql_strings(item, depth + 1)
+            if keys:
+                yield str(key)
+            yield from sql_strings(item, depth + 1, keys)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            yield from sql_strings(item, depth + 1)
+            yield from sql_strings(item, depth + 1, keys)
 
 
 def check_sql_tool(tool_input):
     """A matched SQL MCP tool is judged on every string field of its input, nested ones included: connectors name
     their SQL field differently (query, sql, statements, params.query, ...), and a schema change must not hide it."""
     try:
-        if any(DESTRUCTIVE_SQL.search(s) for s in sql_strings(tool_input)):
-            return 'deny', MSG['sql']
+        strings = list(sql_strings(tool_input))
+        values = list(sql_strings(tool_input, keys=False))
     except TooDeep:
         return 'deny', MSG['deep']
+    # each string alone, and every value joined, as the earlier check joined its four fields: a statement split over
+    # two fields is still one statement to a connector that concatenates them
+    if any(DESTRUCTIVE_SQL.search(s) for s in strings) or DESTRUCTIVE_SQL.search(' '.join(values)):
+        return 'deny', MSG['sql']
     return None
 
 

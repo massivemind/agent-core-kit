@@ -47,6 +47,13 @@ import common  # noqa: E402
 REAL = os.environ.get('CODEX_HOME') or os.path.join(common.HOME, '.codex')
 KEEP = ('model', 'model_reasoning_effort', 'personality')
 LOG = os.path.join(common.LEARN, 'codex-scratch-runs.log')  # inside local/, which the kit never commits
+
+
+def log_run(line):
+    """One line in the run log: a 0600 file in the 0700 learning folder, whatever the umask."""
+    common.private_dir(os.path.dirname(LOG))
+    with common.private_open(LOG) as fh:
+        fh.write(line + '\n')
 CODEX = shutil.which('codex')
 # The only variables a scratch run inherits (the docstring lists the same names): no tokens, keys or agent sockets.
 ENV_ALLOW = ('PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES', 'TERM', 'COLORTERM', 'NO_COLOR', 'TZ', 'TMPDIR',
@@ -191,9 +198,7 @@ def run(d, prompt, hooks=False, extra=()):
     with open(events, 'w') as out:
         rc = subprocess.run(cmd, env=env_for(d), stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                             timeout=1800).returncode
-    os.makedirs(os.path.dirname(LOG), exist_ok=True)
-    with open(LOG, 'a') as fh:
-        fh.write('%s rc=%d %s\n' % (stamp, rc, d))
+    log_run('%s rc=%d %s' % (stamp, rc, d))
     print(json.dumps({'rc': rc, 'events': events, 'last_message': last}))
     return rc
 
@@ -255,8 +260,7 @@ def app(d, prompt, hooks=False):
         except subprocess.TimeoutExpired:
             proc.terminate()
         out.close()
-    with open(LOG, 'a') as fh:
-        fh.write('%s rc=%d app %s\n' % (stamp, rc, d))
+    log_run('%s rc=%d app %s' % (stamp, rc, d))
     print(json.dumps({'rc': rc, 'events': events, 'thread': thread}))
     return rc
 
