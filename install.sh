@@ -94,6 +94,31 @@ git_identity() {
   fi
 }
 
+# Paths in local/ that must never reach its commits: backups can hold copies of settings.json (which may contain
+# tokens), and the learning data holds captured session text.
+LOCAL_IGNORED=("backups/" "install-state.json" "versions.json" "learning/inbox/" "learning/review/" "learning/.state.json"
+  "learning/.notice_state.json" "learning/hook-errors.log" "learning/codex-scratch-runs.log" ".DS_Store" "__pycache__/")
+
+reconcile_gitignore() {
+  # A new local/.gitignore gets the whole list; an existing one (an earlier kit's, or edited by you) gets each missing
+  # pattern appended once, after your own lines.
+  local f="$LOCAL/.gitignore" p added=0
+  if [ ! -f "$f" ]; then
+    printf '%s\n' "# backups can hold copies of settings.json, which may contain tokens" "${LOCAL_IGNORED[@]}" >"$f"
+    return
+  fi
+  for p in "${LOCAL_IGNORED[@]}"; do
+    grep -qxF -- "$p" "$f" && continue
+    if [ "$added" -eq 0 ]; then
+      [ -z "$(tail -c1 "$f")" ] || printf '\n' >>"$f"
+      printf '%s\n' "# added by agent-core-kit: sensitive paths that stay out of local/'s commits" >>"$f"
+    fi
+    printf '%s\n' "$p" >>"$f"
+    added=$((added + 1))
+  done
+  [ "$added" -eq 0 ] || echo "       $(tilde "$f"): added $added sensitive path(s) that were not ignored yet"
+}
+
 ensure_local() {
   local d
   mkdir -p "$LOCAL/learning"
@@ -110,15 +135,7 @@ ensure_local() {
     chmod u+rw "$LOCAL/config.json"
     echo "       created $(tilde "$LOCAL")/config.json"
   fi
-  if [ ! -f "$LOCAL/.gitignore" ]; then
-    printf '%s\n' "# backups can hold copies of settings.json, which may contain tokens" "backups/" "install-state.json" "versions.json" \
-      "learning/inbox/" "learning/review/" "learning/.state.json" "learning/.notice_state.json" "learning/hook-errors.log" ".DS_Store" "__pycache__/" \
-      >"$LOCAL/.gitignore"
-  elif ! grep -qx 'install-state.json' "$LOCAL/.gitignore"; then
-    # a local/ made by an earlier kit: the install record now lives here and stays out of its commits
-    [ -z "$(tail -c1 "$LOCAL/.gitignore")" ] || printf '\n' >>"$LOCAL/.gitignore"
-    printf '%s\n' "install-state.json" >>"$LOCAL/.gitignore"
-  fi
+  reconcile_gitignore
   if [ ! -d "$LOCAL/.git" ]; then
     for d in inbox review proposals; do
       [ -e "$LOCAL/learning/$d/.gitkeep" ] || : >"$LOCAL/learning/$d/.gitkeep"

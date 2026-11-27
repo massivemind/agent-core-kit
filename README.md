@@ -254,7 +254,7 @@ If the sync fails, it rolls itself back and the previous commit is checked out a
 `--restore <timestamp>-update` puts back the exact files that update replaced. The kit folder must have no changes to
 tracked files; `local/` and `build/` are ignored.
 
-`--sync` rebuilds the generated files and copies the kit's agents, skills and hooks. It leaves your rulebook and config alone; it only updates `local/install-state.json` and, once, `local/.gitignore`. `bash install.sh --check` lists any drift between the kit and what is installed.
+`--sync` rebuilds the generated files and copies the kit's agents, skills and hooks. It leaves your rulebook and config alone; it only updates `local/install-state.json` and appends to `local/.gitignore` each sensitive path it does not list yet (backups, install state and versions, the learning inbox, review bundles, learning state and logs), once, after your own lines. `bash install.sh --check` lists any drift between the kit and what is installed.
 
 Codex files other than its `AGENTS.md` (agents, hooks, rules, the memories pin) are written only while no Codex process is running, and the desktop app counts. If Codex is open, `--sync` says which files are waiting; quit Codex and run it again. Codex asks you to trust changed hooks again in `/hooks`.
 
