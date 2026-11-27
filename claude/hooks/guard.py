@@ -3626,15 +3626,97 @@ def check_sql_tool(tool_input):
 
 
 ADVISOR_MODEL = 'fable'  # claude/agents/advisor.md
+# Claude Code's own alias mapping: these variables point a model alias at another model id
+ALIAS_ENV = {'opus': 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'sonnet': 'ANTHROPIC_DEFAULT_SONNET_MODEL',
+             'haiku': 'ANTHROPIC_DEFAULT_HAIKU_MODEL'}
 
 
-def check_agent(tool_input):
+def agent_dirs(cwd):
+    """Folders Claude Code loads subagents from, most specific first: .claude/agents of the session folder and its
+    parents up to the repo root, the user's (CLAUDE_CONFIG_DIR, ~/.claude), then the kit's own role files."""
+    out, here = [], os.path.abspath(cwd or os.getcwd())
+    while True:
+        out.append(os.path.join(here, '.claude', 'agents'))
+        parent = os.path.dirname(here)
+        if os.path.exists(os.path.join(here, '.git')) or parent == here or here == common.HOME:
+            break
+        here = parent
+    config_dir = os.environ.get('CLAUDE_CONFIG_DIR') or ''
+    if config_dir:
+        out.append(os.path.join(os.path.expanduser(config_dir), 'agents'))
+    out += [os.path.join(common.HOME, '.claude', 'agents'), os.path.join(common.CORE, 'claude', 'agents')]
+    return out
+
+
+def agent_frontmatter(path):
+    """{key: value} from a subagent file's leading --- block."""
+    try:
+        with open(path, encoding='utf-8', errors='replace') as fh:
+            text = fh.read(16384)
+    except OSError:
+        return {}
+    lines = text.split('\n')
+    if not lines or lines[0].strip() != '---':
+        return {}
+    meta = {}
+    for line in lines[1:]:
+        if line.strip() == '---':
+            break
+        key, sep, value = line.partition(':')
+        if sep and key.strip() and not key.startswith((' ', '\t')):
+            meta[key.strip().lower()] = value.strip().strip('"\'')
+    return meta
+
+
+def agent_model(kind, cwd):
+    """The model line of the first subagent definition named kind (by its name: field, else its file name), or None
+    when no definition is found. Names are compared without case, so a near-miss resolves rather than slips."""
+    if not kind:
+        return None
+    for folder in agent_dirs(cwd):
+        for path in sorted(glob.glob(os.path.join(glob.escape(folder), '*.md'))):
+            meta = agent_frontmatter(path)
+            name = meta.get('name') or os.path.splitext(os.path.basename(path))[0]
+            if name.lower() == kind:
+                return meta.get('model', '').lower()
+    return None
+
+
+def agent_models(tool_input, cwd):
+    """Every name the subagent's model goes by: the call's own model, else the definition's model line, else Claude
+    Code's subagent default (CLAUDE_CODE_SUBAGENT_MODEL); inherit is the main session's model; an alias also counts
+    under the id its ANTHROPIC_DEFAULT_*_MODEL mapping names."""
+    model = str(tool_input.get('model') or '').strip().lower()
+    if not model:
+        model = agent_model(str(tool_input.get('subagent_type') or '').strip().lower(), cwd) or ''
+    if not model:
+        model = (os.environ.get('CLAUDE_CODE_SUBAGENT_MODEL') or '').strip().lower() or 'inherit'
+    if model == 'inherit':
+        model = (os.environ.get('ANTHROPIC_MODEL') or '').strip().lower()
+        if not model:
+            settings = os.path.join(os.path.expanduser(os.environ.get('CLAUDE_CONFIG_DIR') or '') or
+                                    os.path.join(common.HOME, '.claude'), 'settings.json')
+            try:
+                with open(settings, encoding='utf-8') as fh:
+                    model = str(json.load(fh).get('model') or '').strip().lower()
+            except (OSError, ValueError, AttributeError):
+                model = ''
+    names = [model]
+    for alias, var in ALIAS_ENV.items():
+        if alias in model and (os.environ.get(var) or '').strip():
+            names.append(os.environ[var].strip().lower())
+    return [n for n in names if n]
+
+
+def check_agent(tool_input, cwd=None):
     """Ask the user before a subagent runs on a gated model (config gated_models), including the advisor agent while its
-    model is gated. Removing fable from gated_models lets the advisor run without the prompt. The only "ask" in the guard."""
+    model is gated. The model is the one the subagent will run on: the call's model, else the agent definition's
+    (project, user or kit), else Claude Code's default and alias mapping. Removing fable from gated_models lets the
+    advisor run without the prompt. The only "ask" in the guard."""
     kind = str(tool_input.get('subagent_type') or '').lower()
-    model = str(tool_input.get('model') or '').lower()
+    models = agent_models(tool_input, cwd)
     gated = [g.lower() for g in _listed(common.config().get('gated_models'))]
-    hit = next((g for g in gated if g in model), None)
+    hit = next((g for g in gated if any(g in m for m in models)), None)
     if hit is None and kind in ('advisor', 'fable-advisor'):
         hit = next((g for g in gated if g in ADVISOR_MODEL), None)
     return ('ask', MSG['gated'] % hit) if hit else None
@@ -4253,7 +4335,7 @@ def main_body():
                                                     + new}}))
                     return
         elif tool in ('Agent', 'Task'):
-            result = check_agent(tool_input)
+            result = check_agent(tool_input, str(data.get('cwd') or os.getcwd()))
         elif SQL_MCP.match(tool):
             result = check_sql_tool(tool_input)
         if result:

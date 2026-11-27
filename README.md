@@ -170,7 +170,7 @@ A PreToolUse hook parses every shell command (quotes, pipes, `bash -c`, heredocs
 | Writes, deletes and moves in `protected_dirs`, or of a parent of a protected path entry | Prove the change on a scratch copy; the user decides. |
 | Schema changes to a `protected_supabase` project outside `scripts/deploy` | Use the repo's deploy script. |
 | Applying learning proposals directly | Leave them for the user and say how many wait. |
-| Spawning a subagent on a model in `gated_models` | Not denied: Claude Code asks you first. |
+| Spawning a subagent on a model in `gated_models`, whether the call names it or the agent's definition selects it | Not denied: Claude Code asks you first. |
 | `gh pr merge` without required reviews or outage/test evidence, merging through `gh api` | Run `pr_review.py <pr> auto`, read its results, then `gh pr merge`. |
 | Committing in a worktree whose `.agent-lane` names the other tool | Leave the change uncommitted and write a handoff note. |
 
@@ -215,7 +215,7 @@ Hooks capture corrections in both tools without being asked. `/learn review` min
 | `projects_root` | `""` | The folder holding your repos. The pre-commit hook is installed there and `/worktree` puts worktrees there. Empty switches both off and worktrees go next to their repo. |
 | `protected_dirs` | `[]` | Read-only data, for shell commands, every file-writing tool and Codex patches. A bare name (`client-exports`) matches that folder name anywhere; a path (`~/clients/acme/data`) also protects its parent folders from moves and deletes. Include path entries for actual locations and symlink aliases you use. |
 | `protected_supabase` | `{}` | Supabase project ref mapped to a one-line note. Schema changes are denied unless they go through `scripts/deploy`. |
-| `gated_models` | `["fable"]` | Subagent models that need your yes. Claude Code asks you before spawning one, the `advisor` agent included. |
+| `gated_models` | `["fable"]` | Subagent models that need your yes. Claude Code asks you before spawning one, the `advisor` agent included. The guard checks the model the subagent will run on: the call's `model`, else the `model:` line of the agent's definition (the project's `.claude/agents`, then yours, then the kit's), else `CLAUDE_CODE_SUBAGENT_MODEL`; `inherit` is the main model, and an alias also counts under the id its `ANTHROPIC_DEFAULT_*_MODEL` variable maps it to. |
 | `stop_hook` | `true` | The Stop hook pushes back once when a turn ends by handing work to you. |
 | `icloud_warning` | `true` | macOS: warn when a repo sits in iCloud-synced Desktop or Documents. |
 | `spend_limit_usd` | `5` | What an agent may spend per action without asking. Used in the messages. |
