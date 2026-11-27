@@ -4,7 +4,8 @@
   codex_hook.py pre-bash        PreToolUse Bash -> guard.py (deny with the alternative; a lone rm -r becomes trash.py),
                                 as tool codex for the .agent-lane check
   codex_hook.py pre-patch       PreToolUse apply_patch: every path it adds, updates, deletes or moves (source and
-                                destination) against config protected_dirs, then budget.py, once per file it writes
+                                destination) against config protected_dirs, then budget.py's check for each file it
+                                writes, in this one process (no subprocess per file)
   codex_hook.py stop            Stop -> stop_steps.py, with Codex update_plan calls read as the task list; does nothing
                                 when config stop_hook is false
   codex_hook.py session-start   SessionStart -> session_start.py (plain stdout becomes developer context)
@@ -96,6 +97,10 @@ def deny(reason):
 
 
 def pre_patch(data):
+    try:
+        import budget  # in-process: a patch of many files costs one hook process, not one per file
+    except BaseException as exc:  # a broken or missing budget.py must not let the patch through
+        raise GuardFailed('budget.py could not be loaded: %r' % (exc,))
     patch = str((data.get('tool_input') or {}).get('command') or '')
     cwd = data.get('cwd') or os.getcwd()
     files = patch_files(patch)
@@ -113,8 +118,7 @@ def pre_patch(data):
                 new = apply_hunks(common.read(os.path.join(cwd, os.path.expanduser(source or path))), hunks)
             except OSError:
                 new = '\n'.join(t for h in hunks for k, t in h if k == '+')
-        out = run('budget.py', {'tool_name': 'Write', 'tool_input': {'file_path': full, 'content': new}, 'cwd': cwd},
-                  guard=True)
+        out = budget.check({'tool_name': 'Write', 'tool_input': {'file_path': full, 'content': new}, 'cwd': cwd})
         if out:
             return out
     return ''
@@ -168,8 +172,13 @@ def prompt(data):
 
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else ''
+    limit = common.MAX_GUARD_INPUT if mode == 'pre-bash' else common.MAX_HOOK_INPUT
     try:
-        data = json.load(sys.stdin)
+        data = common.read_hook_input(limit)  # bounded before parsing
+    except common.InputTooLarge:
+        if mode in GUARDED:
+            print(deny(common.TOO_LARGE_INPUT % (limit // 2 ** 20)))
+        return
     except Exception:
         if mode in GUARDED:
             print(deny(common.MALFORMED_INPUT))

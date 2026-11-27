@@ -171,6 +171,24 @@ def protected_re():
 
 
 MALFORMED_INPUT = 'The hook input is not valid JSON, so this call cannot be checked; it is denied.'
+TOO_LARGE_INPUT = 'The hook input is too large to check (over %d MiB), so this call is denied.'
+MAX_HOOK_INPUT = 16 * 2 ** 20  # bytes of hook JSON read before parsing (file writes and patches carry content)
+MAX_GUARD_INPUT = 2 * 2 ** 20  # the shell, agent and SQL guard (a command over 200,000 characters is refused anyway)
+
+
+class InputTooLarge(ValueError):
+    pass
+
+
+def read_hook_input(limit=MAX_HOOK_INPUT):
+    """The hook's JSON from stdin, read up to limit bytes and only then parsed: InputTooLarge past the bound,
+    ValueError when it is not JSON."""
+    import sys as real_sys  # the module itself, even where a caller has replaced common.sys
+    stream = getattr(real_sys.stdin, 'buffer', real_sys.stdin)
+    raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise InputTooLarge('hook input over %d bytes' % limit)
+    return json.loads(raw.decode('utf-8') if isinstance(raw, bytes) else raw)
 
 
 def deny_json(reason):

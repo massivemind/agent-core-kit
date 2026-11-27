@@ -16,7 +16,7 @@ import common  # noqa: E402
 
 def main():
     try:
-        data = json.load(sys.stdin)
+        data = common.read_hook_input()  # bounded before parsing; an oversized prompt is not captured
     except Exception:
         return
     try:

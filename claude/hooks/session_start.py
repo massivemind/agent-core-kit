@@ -47,7 +47,7 @@ def ensure_git_hook(root):
 
 def main():
     try:
-        data = json.load(sys.stdin)
+        data = common.read_hook_input()  # bounded before parsing
     except Exception:
         data = {}
     try:

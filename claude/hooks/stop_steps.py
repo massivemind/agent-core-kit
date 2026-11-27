@@ -201,7 +201,7 @@ def decide(text, events):
 
 def main():
     try:
-        data = json.load(sys.stdin)
+        data = common.read_hook_input()  # bounded before parsing; advisory, so an oversized payload passes quietly
     except Exception:
         return
     try:

@@ -4312,7 +4312,10 @@ def command_substitutions(cmd):
 
 def main_body():
     try:
-        data = json.load(sys.stdin)
+        data = common.read_hook_input(common.MAX_GUARD_INPUT)  # bounded before parsing
+    except common.InputTooLarge:
+        print(common.deny_json(common.TOO_LARGE_INPUT % (common.MAX_GUARD_INPUT // 2 ** 20)))
+        return
     except Exception:
         print(common.deny_json(common.MALFORMED_INPUT))  # a guarded call that cannot be read is not let through
         return
