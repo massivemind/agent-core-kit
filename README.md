@@ -232,6 +232,7 @@ Hooks capture corrections in both tools without being asked. `/learn review` min
 | `pr_gate.test_commands` | `{}` | GitHub repo name to full test command argument array, for example `{"acme/shop": ["python3", "-m", "unittest", "discover", "-s", "tests"]}`. Required for the outage fallback. |
 | `routing.claude_week_limit_pct` | `80` | Past this share of Claude's weekly limit, new lanes go to Codex. |
 | `codex.models` | `{}` | Role (`explorer`, `worker`, `verifier`, `reviewer`, or the Claude names `Explore`, `worker`, `verifier`, `reviewer`) to Codex model name. Empty means no model line, so Codex uses its default. |
+| `learning.retention_days` | `90` | Captured signals in `learning/inbox/` and review bundles in `learning/review/` older than this many days are purged (on every capture, `learn.py mine`, `bundle` and `purge`). `0` keeps them forever. |
 | `codex.pin_memories_off` | `false` | Write `memories = false` into Codex's config. Only done while no Codex process runs; on Python without tomllib only in simple files, otherwise it says how to set it by hand. Uninstall undoes it. |
 
 ## Updating
@@ -264,7 +265,7 @@ Codex files other than its `AGENTS.md` (agents, hooks, rules, the memories pin) 
 
 ## Privacy
 
-`local/` stays on your machine. The kit's `.gitignore` excludes it, and it is its own git repo: keep it off public remotes. The learning inbox holds the text of prompts the hooks flagged as corrections, and review bundles quote them, so treat those folders like your shell history; `local/.gitignore` keeps them, the backups, the install state and the hook log out of `local/`'s commits. Mining reads Claude Code and Codex transcripts and never changes them. `pr_review.py` redacts secret-like strings (tokens, keys, private key blocks) from a review before posting it as a PR comment. Nothing in the kit sends data anywhere by itself; the curator reads signals inside a normal Claude session when you run `/learn review`, and it is told never to quote captured text in a proposal.
+`local/` stays on your machine. The kit's `.gitignore` excludes it, and it is its own git repo: keep it off public remotes. The learning inbox holds the text of prompts the hooks flagged as corrections, and review bundles quote them, so treat those folders like your shell history; `local/.gitignore` keeps them, the backups, the install state and the hook log out of `local/`'s commits. Before anything is stored, capture and mining redact secret-like strings (tokens, keys, private key blocks, credential assignments) with the same patterns `pr_review.py` uses, and review bundles redact again, which also covers records stored by an earlier kit. Learning files are created 0600 in 0700 folders whatever your umask, and records older than `learning.retention_days` (90 by default) are purged; `python3 bin/learn.py purge` does it on demand. Mining reads Claude Code and Codex transcripts and never changes them. `pr_review.py` redacts secret-like strings (tokens, keys, private key blocks) from a review before posting it as a PR comment. Nothing in the kit sends data anywhere by itself; the curator reads signals inside a normal Claude session when you run `/learn review`, and it is told never to quote captured text in a proposal.
 
 ## Licence
 

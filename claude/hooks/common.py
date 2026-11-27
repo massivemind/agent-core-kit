@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -73,6 +74,7 @@ DEFAULTS = {
                 'trust_codex_bot': False, 'allow_single_on_unavailable': False, 'test_commands': {}},
     'routing': {'claude_week_limit_pct': 80},
     'codex': {'models': {}, 'pin_memories_off': False},
+    'learning': {'retention_days': 90},
 }
 _CONFIG = None
 
@@ -227,8 +229,8 @@ def render(text):
 
 def log_error(where, exc):
     try:
-        os.makedirs(LEARN, exist_ok=True)
-        with open(ERRLOG, 'a', encoding='utf-8') as fh:
+        private_dir(LEARN)
+        with private_open(ERRLOG) as fh:
             fh.write('%s %s %r\n' % (time.strftime('%Y-%m-%dT%H:%M:%S'), where, exc))
     except Exception:
         pass
@@ -237,6 +239,143 @@ def log_error(where, exc):
 def read(path):
     with open(path, encoding='utf-8', errors='replace') as fh:
         return fh.read()
+
+
+# ---------------------------------------------------------------- redaction (PR comments and the learning loop)
+
+REDACTED = '[REDACTED]'
+# Match the complete literal after a credential name, including dots and quoted whitespace.
+NAMED_SECRET = re.compile(
+    r"""(?P<prefix>\b(?P<name>(?:[\w.-]{1,64}[_-]|[a-zA-Z]{1,32}(?=[A-Z])|(?i:api|access|refresh|client|private|db))?(?i:token|secret|password|passwd|key))\b["']?[ \t]*[:=][ \t\r\n]*)"""
+    r"""(?:(?P<ticks>`{1,16})(?P<code>[\s\S]*?)(?:(?<!`)(?P=ticks)(?!`)|$)|"(?P<double>(?:\\.|[^"\\])*)(?:"|$)|'(?P<single>(?:\\.|[^'\\])*)(?:'|$)|(?P<bare>(?:\\[\s\S]|[^\s`\\]|\\$)+))""")
+# Standalone credential shapes which need no assignment name.
+SECRET_PATTERNS = [
+    (re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----'
+                r'(?:.{0,10000}?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|(?:[ \t]*\n[A-Za-z0-9+/=]{20,}[ \t]*)*)', re.S),
+     REDACTED),
+    (re.compile(r'(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}'), REDACTED),
+    (re.compile(r'(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}'), REDACTED),
+    (re.compile(r'(?<![A-Za-z0-9])sk-(?:ant-)?[A-Za-z0-9_-]{20,}'), REDACTED),
+    (re.compile(r'(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])'), REDACTED),
+    (re.compile(r'(?<![A-Za-z0-9])xox[a-zA-Z]-[A-Za-z0-9-]{10,}'), REDACTED),
+    (re.compile(r'\bbearer\s+[A-Za-z0-9._~+/=-]{20,}', re.I), 'Bearer ' + REDACTED),
+    (re.compile(r'(?<=://)[^/\s:@]+:[^/\s@]+(?=@)'), REDACTED),
+]
+
+
+def redact(text):
+    """(text with everything that looks like a secret replaced by [REDACTED], how many were replaced). A review is
+    written by a model that has read the whole diff, so it can quote a token the diff contains."""
+    total = 0
+    def named(match):
+        nonlocal total
+        group = match.lastgroup
+        value = match.group(group)
+        name = match['name'].lower()
+        if value == REDACTED:
+            return match[0]
+        if group == 'bare':
+            if name in ('key', 'token') and re.fullmatch(r"[A-Za-z_][\w.]*\.get\(['\"][^'\"]+['\"]\)", value):
+                return match[0]
+            if name == 'key' and re.fullmatch(r"(?:[\w.-]+/)+[\w.-]+\.(?:py|tsx?|jsx?)", value.rstrip('.')):
+                return match[0]
+        total += 1
+        start, end = match.span(group)
+        return match[0][:start - match.start()] + REDACTED + match[0][end - match.start():]
+    for pattern, replacement in SECRET_PATTERNS:
+        text, n = pattern.subn(replacement, text)
+        total += n
+    text = NAMED_SECRET.sub(named, text)
+    return text, total
+
+
+KEEP_UNREDACTED = ('id', 'ts', 'kind', 'tool', 'score', 'session')
+
+
+def redact_record(rec):
+    """A learning record with every string field (nested ones too) passed through redact(); ids and stamps stay."""
+    def walk(value):
+        if isinstance(value, str):
+            return redact(value)[0]
+        if isinstance(value, list):
+            return [walk(v) for v in value]
+        if isinstance(value, dict):
+            return dict((k, walk(v)) for k, v in value.items())
+        return value
+    return dict((k, v if k in KEEP_UNREDACTED else walk(v)) for k, v in rec.items())
+
+
+# ---------------------------------------------------------------- private learning files and retention
+
+def private_dir(path):
+    """A folder only the user can open (0700), whatever the umask."""
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def private_open(path, mode='a'):
+    """A text file only the user can read (0600), created that way, whatever the umask."""
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if mode == 'a' else os.O_TRUNC)
+    fd = os.open(path, flags, 0o600)
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, mode, encoding='utf-8')
+
+
+def retention_days():
+    """config learning.retention_days (default 90): captured signals and review bundles older than this are purged.
+    0 keeps them forever."""
+    value = (config().get('learning') or {}).get('retention_days')
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return DEFAULTS['learning']['retention_days']
+    return int(value)
+
+
+def purge_expired(now=None):
+    """Drop inbox records and review bundles older than retention_days(). Returns (records, review folders) removed."""
+    days = retention_days()
+    if not days:
+        return 0, 0
+    cutoff = (now or time.time()) - days * 86400
+    stamp = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(cutoff))
+    records = folders = 0
+    for fn in sorted(os.listdir(INBOX)) if os.path.isdir(INBOX) else []:
+        if not fn.endswith('.jsonl') or not re.match(r'^\d{4}-\d{2}', fn) or fn[:7] > stamp[:7]:
+            continue  # a month that starts after the cutoff holds nothing old
+        path = os.path.join(INBOX, fn)
+        try:
+            lines = _nonblank_lines(path)
+        except OSError:
+            continue
+        kept = []
+        for line in lines:
+            try:
+                ts = str(json.loads(line).get('ts') or fn[:7] + '-01')
+            except (ValueError, AttributeError):
+                ts = fn[:7] + '-01'
+            if ts >= stamp:
+                kept.append(line)
+        if len(kept) == len(lines):
+            continue
+        records += len(lines) - len(kept)
+        if kept:
+            tmp = path + '.tmp'
+            with private_open(tmp, 'w') as fh:
+                fh.write(''.join(l if l.endswith('\n') else l + '\n' for l in kept))
+            os.replace(tmp, path)
+        else:
+            os.unlink(path)
+    review = os.path.join(LEARN, 'review')
+    for name in sorted(os.listdir(review)) if os.path.isdir(review) else []:
+        if re.match(r'^\d{4}-\d{2}-\d{2}', name) and name[:10] < stamp[:10] and os.path.isdir(os.path.join(review, name)):
+            shutil.rmtree(os.path.join(review, name), ignore_errors=True)
+            folders += 1
+    return records, folders
+
+
+def _nonblank_lines(path):
+    with open(path, encoding='utf-8', errors='replace') as fh:
+        return [l for l in fh if l.strip()]
 
 
 # ---------------------------------------------------------------- install journal (rollback of a failed install)
@@ -441,10 +580,14 @@ def make_id(rec):
 
 
 def append_inbox(rec):
-    os.makedirs(INBOX, exist_ok=True)
+    """Store one signal: secrets redacted first, in a 0600 file inside 0700 folders; expired records go first."""
+    rec = redact_record(rec)
+    private_dir(LEARN)
+    private_dir(INBOX)
+    purge_expired()
     rec.setdefault('ts', time.strftime('%Y-%m-%dT%H:%M:%S'))
     rec.setdefault('id', make_id(rec))
-    with open(os.path.join(INBOX, time.strftime('%Y-%m') + '.jsonl'), 'a', encoding='utf-8') as fh:
+    with private_open(os.path.join(INBOX, time.strftime('%Y-%m') + '.jsonl')) as fh:
         fh.write(json.dumps(rec, ensure_ascii=False) + '\n')
     return rec['id']
 
@@ -479,9 +622,9 @@ def load_state():
 
 
 def save_state(state):
-    os.makedirs(LEARN, exist_ok=True)
+    private_dir(LEARN)
     tmp = STATE_FILE + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as fh:
+    with private_open(tmp, 'w') as fh:
         json.dump(state, fh, indent=1)
     os.replace(tmp, STATE_FILE)
 

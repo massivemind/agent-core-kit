@@ -34,29 +34,14 @@ import review_worker  # noqa: E402
 PLUGIN = os.path.join(CORE, 'vendor', 'codex-plugin-cc', 'plugins', 'codex', 'scripts')
 GH = os.environ.get('AGENT_CORE_GH') or 'gh'
 MAX_TEXT = 60000  # GitHub rejects comments over 65536 characters; the verdict line must always survive
-REDACTED = '[REDACTED]'
-# Match the complete literal after a credential name, including dots and quoted whitespace.
-NAMED_SECRET = re.compile(
-    r"""(?P<prefix>\b(?P<name>(?:[\w.-]{1,64}[_-]|[a-zA-Z]{1,32}(?=[A-Z])|(?i:api|access|refresh|client|private|db))?(?i:token|secret|password|passwd|key))\b["']?[ \t]*[:=][ \t\r\n]*)"""
-    r"""(?:(?P<ticks>`{1,16})(?P<code>[\s\S]*?)(?:(?<!`)(?P=ticks)(?!`)|$)|"(?P<double>(?:\\.|[^"\\])*)(?:"|$)|'(?P<single>(?:\\.|[^'\\])*)(?:'|$)|(?P<bare>(?:\\[\s\S]|[^\s`\\]|\\$)+))""")
+REDACTED = common.REDACTED
+NAMED_SECRET = common.NAMED_SECRET  # credential assignments, in common.py
 
 EVIDENCE_TITLE = '## Agent-core review availability'
 EVIDENCE_MARK = 'AGENT_CORE_REVIEW_EVIDENCE_V1: '
 RUN_MARK = 'AGENT_CORE_REVIEW_RUN_V1: '
 RUN_TITLE = '## Agent-core review run'
-# Standalone credential shapes which need no assignment name.
-SECRET_PATTERNS = [
-    (re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----'
-                r'(?:.{0,10000}?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|(?:[ \t]*\n[A-Za-z0-9+/=]{20,}[ \t]*)*)', re.S),
-     REDACTED),
-    (re.compile(r'(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}'), REDACTED),
-    (re.compile(r'(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}'), REDACTED),
-    (re.compile(r'(?<![A-Za-z0-9])sk-(?:ant-)?[A-Za-z0-9_-]{20,}'), REDACTED),
-    (re.compile(r'(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])'), REDACTED),
-    (re.compile(r'(?<![A-Za-z0-9])xox[a-zA-Z]-[A-Za-z0-9-]{10,}'), REDACTED),
-    (re.compile(r'\bbearer\s+[A-Za-z0-9._~+/=-]{20,}', re.I), 'Bearer ' + REDACTED),
-    (re.compile(r'(?<=://)[^/\s:@]+:[^/\s@]+(?=@)'), REDACTED),
-]
+SECRET_PATTERNS = common.SECRET_PATTERNS  # standalone credential shapes, in common.py
 
 
 def sh(cmd, **kw):
@@ -235,30 +220,7 @@ def claude_review(base):
     return Review(verdict, text or diagnostic(out.stderr.strip()), reason)
 
 
-def redact(text):
-    """(text with everything that looks like a secret replaced by [REDACTED], how many were replaced). A review is
-    written by a model that has read the whole diff, so it can quote a token the diff contains."""
-    total = 0
-    def named(match):
-        nonlocal total
-        group = match.lastgroup
-        value = match.group(group)
-        name = match['name'].lower()
-        if value == REDACTED:
-            return match[0]
-        if group == 'bare':
-            if name in ('key', 'token') and re.fullmatch(r"[A-Za-z_][\w.]*\.get\(['\"][^'\"]+['\"]\)", value):
-                return match[0]
-            if name == 'key' and re.fullmatch(r"(?:[\w.-]+/)+[\w.-]+\.(?:py|tsx?|jsx?)", value.rstrip('.')):
-                return match[0]
-        total += 1
-        start, end = match.span(group)
-        return match[0][:start - match.start()] + REDACTED + match[0][end - match.start():]
-    for pattern, replacement in SECRET_PATTERNS:
-        text, n = pattern.subn(replacement, text)
-        total += n
-    text = NAMED_SECRET.sub(named, text)
-    return text, total
+redact = common.redact  # shared with the learning loop, which redacts before it stores
 
 
 def verdict_comment(title, head, text, verdict, run_id=None):
