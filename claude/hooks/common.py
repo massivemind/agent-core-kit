@@ -6,6 +6,7 @@ import base64
 import binascii
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -96,9 +97,118 @@ def kit_cmd(rel, interpreter=None):
     return (interpreter + ' ' + path).strip()
 
 
+def _is_text(value):
+    return isinstance(value, str)
+
+
+def _is_switch(value):
+    return isinstance(value, bool)
+
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _is_texts(value):
+    return isinstance(value, str) or isinstance(value, list) and all(isinstance(member, str) for member in value)
+
+
+def _is_text_map(value):
+    return isinstance(value, dict) and all(isinstance(member, str) for member in value.values())
+
+
+def _is_supabase(value):
+    return _is_text_map(value) or _is_texts(value)
+
+
+def _is_argv(value):
+    return isinstance(value, list) and all(isinstance(a, str) for a in value)
+
+
+def _is_argv_map(value):
+    return isinstance(value, dict) and all(_is_argv(argv) for argv in value.values())
+
+
+TEXT = ('a string', _is_text)
+SWITCH = ('true or false', _is_switch)
+NUMBER = ('a number', _is_number)
+TEXTS = ('a string or a list of strings', _is_texts)
+# an object whose values have one shape: (what it is, its check, the shape of each value)
+MODEL_MAP = ('an object of role to model name', _is_text_map, TEXT)
+ARGV_MAP = ('an object of owner/repo to a list of argument strings', _is_argv_map,
+            ('a list of argument strings', _is_argv))
+SUPABASE = ('an object of project ref to note, or a list of project refs', _is_supabase, ('a string (the note)', _is_text))
+# Every key the kit reads from local/config.json (grep config().get across bin/ and claude/hooks/), with the JSON shape
+# it must have. A dict here is an object whose listed keys have those shapes; other keys in it are left alone. A value
+# of another shape, or a list member that is not a string, is a config error: config_error() names it and the guards
+# deny exactly as for a file that is not JSON. Unknown top-level keys are ignored.
+CONFIG_TYPES = {
+    'user_name': TEXT,
+    'projects_root': TEXT,
+    'protected_dirs': TEXTS,
+    'protected_supabase': SUPABASE,
+    'gated_models': TEXTS,
+    'stop_hook': SWITCH,
+    'icloud_warning': SWITCH,
+    'spend_limit_usd': NUMBER,
+    'permission_mode': TEXT,
+    'auto_mode_environment': TEXTS,
+    'pr_gate': {'enabled': SWITCH, 'branches': TEXTS, 'repos': TEXTS, 'reviewers': TEXTS, 'trust_codex_bot': SWITCH,
+                'allow_single_on_unavailable': SWITCH,
+                'test_commands': ARGV_MAP},
+    'routing': {'claude_week_limit_pct': NUMBER},
+    'codex': {'models': MODEL_MAP, 'pin_memories_off': SWITCH},
+    'learning': {'retention_days': NUMBER},
+}
+
+
+def _json_kind(value):
+    if value is None:
+        return 'null'
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, (int, float)):
+        return 'a number' if math.isfinite(value) else '%s (not a JSON number)' % value
+    return {str: 'a string', list: 'a list', dict: 'an object'}.get(type(value), type(value).__name__)
+
+
+def config_type_errors(mine):
+    """[(key path, what it holds, the shape it needs)] for every setting in mine (a parsed config object) whose JSON
+    shape differs from CONFIG_TYPES, in file order."""
+    errors = []
+
+    def check(path, value, shape):
+        if isinstance(shape, dict):
+            if not isinstance(value, dict):
+                errors.append((path, _json_kind(value), 'an object'))
+                return
+            for key, item in value.items():
+                if key in shape:
+                    check(path + '.' + key, item, shape[key])
+            return
+        need, fits = shape[:2]
+        if fits(value):
+            return
+        if shape is TEXTS and isinstance(value, list):  # name the first member that is not a string
+            member = next(k for k, m in enumerate(value) if not isinstance(m, str))
+            errors.append(('%s[%d]' % (path, member), _json_kind(value[member]), 'a string'))
+        elif len(shape) > 2 and isinstance(value, dict):  # an object of the right kind: name the value that is not
+            key = next(k for k, m in value.items() if not shape[2][1](m))
+            name = key if re.fullmatch(r'[\w./@-]{1,80}', key) else json.dumps(key[:80])  # one line, however it is named
+            check('%s.%s' % (path, name), value[key], shape[2])
+        else:
+            errors.append((path, _json_kind(value), need))
+
+    for key, value in mine.items():
+        if key in CONFIG_TYPES:
+            check(key, value, CONFIG_TYPES[key])
+    return errors
+
+
 def config(reload=False):
     """DEFAULTS merged with LOCAL/config.json (one level deep for dict values). A list-valued key given as one string
-    becomes a one-item list (protected_dirs: "exports" is ["exports"]). Never raises."""
+    becomes a one-item list (protected_dirs: "exports" is ["exports"]). A setting of the wrong shape (CONFIG_TYPES)
+    keeps its default here, for the advisory hooks, and makes config_error() name it, for the guards. Never raises."""
     global _CONFIG, _CONFIG_ERROR
     if _CONFIG is not None and not reload:
         return _CONFIG
@@ -117,6 +227,12 @@ def config(reload=False):
         mine, _CONFIG_ERROR = {}, 'cannot be read (%s)' % (exc.strerror or type(exc).__name__)
     if not isinstance(mine, dict):
         mine, _CONFIG_ERROR = {}, 'is not a JSON object'
+    wrong = config_type_errors(mine)
+    if wrong:  # a setting of the wrong JSON shape: the guards deny, naming it and the shape it needs
+        path, holds, need = wrong[0]
+        more = ' (and %d more setting%s of the wrong shape)' % (len(wrong) - 1, 's' * (len(wrong) > 2)) \
+            if len(wrong) > 1 else ''
+        _CONFIG_ERROR = ('sets %s to %s%s' % (path, holds, more), 'Set %s to %s' % (path, need))
     for key, value in (mine.items() if isinstance(mine, dict) else []):
         if key.startswith('_'):
             continue
@@ -140,18 +256,21 @@ def config(reload=False):
 
 
 CONFIG_UNREADABLE = ('%s %s, so the guards cannot tell which folders, databases and models it protects; this call is '
-                     'denied. Fix the file (check it with: python3 -m json.tool %s); editing it with the file tools is '
-                     'allowed.')
+                     'denied. %s; editing it with the file tools is allowed.')
 
 
 def config_error():
-    """For the guards (guard.py, budget.py, the Codex pre-bash and pre-patch modes): one line naming local/config.json
-    and why it cannot be used, when it exists but is not readable JSON object; else None. The advisory hooks ignore it
-    and run on the defaults."""
+    """For the guards (guard.py, budget.py, the Codex pre-bash and pre-patch modes): one line naming local/config.json,
+    why it cannot be used and the repair, when it exists but is not a readable JSON object or a setting in it has the
+    wrong shape (CONFIG_TYPES); else None. The advisory hooks ignore it and run on the defaults."""
     config()
     if _CONFIG_ERROR is None:
         return None
-    return CONFIG_UNREADABLE % (CONFIG_PATH, _CONFIG_ERROR, shlex.quote(CONFIG_PATH))
+    if isinstance(_CONFIG_ERROR, tuple):  # a setting of the wrong shape: name it and the shape it needs
+        what, repair = _CONFIG_ERROR
+        return CONFIG_UNREADABLE % (CONFIG_PATH, what, repair + ' (README, Config reference)')
+    return CONFIG_UNREADABLE % (CONFIG_PATH, _CONFIG_ERROR,
+                                'Fix the file (check it with: python3 -m json.tool %s)' % shlex.quote(CONFIG_PATH))
 
 
 def is_config_file(path, cwd=None):
@@ -174,7 +293,7 @@ def _fits_default(default, value):
     if isinstance(default, bool):
         return isinstance(value, bool)
     if isinstance(default, (int, float)):
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
+        return _is_number(value)
     if isinstance(default, list):
         return (isinstance(value, str) and bool(value.strip()) or isinstance(value, list)
                 and all(isinstance(member, str) and bool(member.strip()) for member in value))

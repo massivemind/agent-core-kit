@@ -96,7 +96,12 @@ class ProtectedListEntries(unittest.TestCase):
             for command in ('touch lake-data/raw', 'touch ~/vault-data/raw'):
                 with self.subTest(invalid=invalid, command=command):
                     self.assertEqual(bash(command, local=local)[0], 'deny')
-            self.assertIsNone(bash('cat lake-data/manifest.json', local=local)[0])
+            read, out = bash('cat lake-data/manifest.json', local=local)
+            if isinstance(invalid, str):  # a blank entry protects nothing and is dropped
+                self.assertIsNone(read)
+            else:  # a member that is not a string is a config error: every guarded call is denied until it is fixed
+                self.assertEqual(read, 'deny')
+                self.assertIn('protected_dirs[1]', out['hookSpecificOutput']['permissionDecisionReason'])
 
     def test_an_explicit_empty_list_preserves_the_kits_blank_policy(self):
         local = make_local(dict(TEST_CONFIG, protected_dirs=[]))

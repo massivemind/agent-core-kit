@@ -124,5 +124,116 @@ class BrokenConfig(unittest.TestCase):
         self.assertIsNone(decision(self.bash('ls')))
 
 
+# One wrong JSON shape per setting the kit reads; config.example.json and the suite's own config must pass.
+WRONG = {
+    'user_name': 5, 'projects_root': ['~/Code'], 'protected_dirs': {'lake-data': True}, 'protected_supabase': 5,
+    'gated_models': {'fable': 1}, 'stop_hook': 'false', 'icloud_warning': 0, 'spend_limit_usd': '5',
+    'permission_mode': None, 'auto_mode_environment': [['x']],
+    'pr_gate': {'enabled': 'yes'}, 'pr_gate.branches': {'branches': {'main': 1}}, 'pr_gate.repos': {'repos': 5},
+    'pr_gate.reviewers': {'reviewers': [None]}, 'pr_gate.trust_codex_bot': {'trust_codex_bot': 1},
+    'pr_gate.allow_single_on_unavailable': {'allow_single_on_unavailable': 'true'},
+    'pr_gate.test_commands': {'test_commands': {'acme/shop': 'make test'}},
+    'routing': {'claude_week_limit_pct': 'soon'}, 'codex': {'models': {'worker': 5}},
+    'codex.pin_memories_off': {'pin_memories_off': 'no'}, 'learning': {'retention_days': [90]},
+}
+
+
+def config_error_for(local):
+    """common.config_error() for a local/ folder, read in a fresh process."""
+    script = 'import sys; sys.path.insert(0, sys.argv[1]); import common; print(common.config_error() or "")'
+    out = subprocess.run([sys.executable, '-c', script, HOOKS], capture_output=True, text=True, timeout=30,
+                         env=env_for(local))
+    return out.stdout.strip()
+
+
+class WrongShapes(unittest.TestCase):
+    """A setting of the wrong JSON type inside a valid object is a config error exactly like a truncated file: every
+    protected write is denied and the line names the setting, the shape it needs and the file."""
+    setUp, write, bash, codex = BrokenConfig.setUp, BrokenConfig.write, BrokenConfig.bash, BrokenConfig.codex
+
+    def shaped(self, value):
+        with open(self.cfg, 'w') as fh:
+            json.dump({'protected_dirs': value, 'gated_models': ['fable']}, fh)
+
+    SHAPES = (('an object', {'lake-data': True}), ('a number', 5), ('null', None), ('a nested list', [['lake-data']]),
+              ('a list of objects', [{'path': 'lake-data'}]), ('a non-string member', ['lake-data', 5]),
+              ('true', True))
+
+    def test_a_wrong_protected_dirs_shape_denies_every_protected_call(self):
+        body = '*** Begin Patch\n*** Add File: lake-data/n.txt\n+hi\n*** End Patch\n'
+        for label, value in self.SHAPES:
+            with self.subTest(label):
+                self.setUp()
+                self.shaped(value)
+                for out in (self.write('lake-data/x.txt'), self.write('plain/x.txt'), self.bash('rm lake-data/x.txt'),
+                            self.bash('ls'),
+                            self.codex('pre-patch', {'tool_name': 'apply_patch', 'tool_input': {'command': body},
+                                                     'cwd': self.tmp}),
+                            run_hook('guard.py', {'tool_name': 'Agent', 'cwd': self.tmp, 'tool_input': {
+                                'subagent_type': 'worker', 'model': 'fable'}}, local=self.local)):
+                    self.assertEqual(decision(out), 'deny', label)
+                    self.assertIn(self.cfg, reason(out))
+                    self.assertIn('protected_dirs', reason(out))
+                    self.assertIn('a string', reason(out))  # the repair: the shape the setting needs
+                    self.assertNotIn('\n', reason(out))
+
+    def test_the_repair_and_the_advisory_hooks_still_run(self):
+        self.shaped(5)
+        self.assertIsNone(decision(self.write(self.cfg)))
+        out = subprocess.run([sys.executable, os.path.join(HOOKS, 'session_start.py')], input=json.dumps(
+            {'cwd': self.tmp, 'session_id': 's'}), capture_output=True, text=True, env=env_for(self.local), timeout=30)
+        self.assertEqual(out.returncode, 0)
+        self.assertNotIn('"deny"', out.stdout)
+
+    def test_every_setting_the_kit_reads_has_a_checked_shape(self):
+        for key, value in WRONG.items():
+            with self.subTest(key):
+                top = key.partition('.')[0]
+                with open(self.cfg, 'w') as fh:
+                    json.dump({top: value}, fh)
+                got = config_error_for(self.local)
+                self.assertIn(self.cfg, got)
+                self.assertIn(' sets ' + key, got)
+
+    def test_valid_files_and_blank_members_are_not_errors(self):
+        example = os.path.join(os.path.dirname(HOOKS), '..', 'config.example.json')
+        shutil.copyfile(example, self.cfg)
+        self.assertEqual(config_error_for(self.local), '')
+        with open(self.cfg, 'w') as fh:
+            json.dump({'protected_dirs': ['lake-data', '', '  '], 'gated_models': 'fable', 'pr_gate': {
+                'repos': '*', 'test_commands': {'acme/shop': ['make', 'test']}}, 'protected_supabase': ['ref'],
+                'codex': {'models': {}}, 'routing': {'claude_week_limit_pct': 70.5}, 'some_future_key': {'x': 1}}, fh)
+        self.assertEqual(config_error_for(self.local), '')
+        self.assertEqual(decision(self.write('lake-data/x.txt')), 'deny')
+        self.assertIsNone(decision(self.bash('cat lake-data/x.txt')))
+
+    def test_the_type_table_covers_every_key_the_code_reads(self):
+        """A census of the sources: every config key read in bin/ and claude/hooks/ has a row in CONFIG_TYPES."""
+        import re
+        script = ('import json, sys; sys.path.insert(0, sys.argv[1]); import common; print(json.dumps({k: sorted(v) '
+                  'if isinstance(v, dict) else None for k, v in common.CONFIG_TYPES.items()}))')
+        out = subprocess.run([sys.executable, '-c', script, HOOKS], capture_output=True, text=True, timeout=30,
+                             env=env_for(self.local))
+        types = json.loads(out.stdout or '{}')  # read in a fresh process: this suite never imports the hooks itself
+        core = os.path.dirname(os.path.dirname(HOOKS))
+        read = set()
+        for folder in ('bin', os.path.join('claude', 'hooks')):
+            for name in os.listdir(os.path.join(core, folder)):
+                if not name.endswith('.py'):
+                    continue
+                with open(os.path.join(core, folder, name), encoding='utf-8') as fh:
+                    text = fh.read()
+                read.update(re.findall(r"(?:config\(\)|\bcfg)\.get\('(\w+)'", text))
+                read.update('%s.%s' % m for m in re.findall(r"config\(\)\.get\('(\w+)'\) or \{\}\)\.get\('(\w+)'", text))
+                read.update('pr_gate.' + m for m in re.findall(r"\bgate\.get\('(\w+)'", text))
+        self.assertGreaterEqual(len(read), 25, sorted(read))  # the census found the readers, not nothing
+        for key in sorted(read):
+            top, _, sub = key.partition('.')
+            with self.subTest(key):
+                self.assertIn(top, types)
+                if sub:
+                    self.assertIn(sub, types[top] or [])
+
+
 if __name__ == '__main__':
     unittest.main()
