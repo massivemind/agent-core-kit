@@ -22,7 +22,7 @@ one real passing review plus passing tests on the same head when config pr_gate 
 The one decision that is not a deny: spawning a subagent on a model listed in config gated_models (and the advisor
 agent) returns "ask", so Claude Code prompts the user; that prompt also appears in bypass mode.
 Prints a decision as JSON, or nothing to let the call through.
-Its own errors deny the call and go to learning/hook-errors.log.
+Its own errors deny the call and go to learning/hook-errors.log; so does hook input that is not valid JSON.
 """
 import fnmatch
 import glob
@@ -4208,6 +4208,7 @@ def main_body():
     try:
         data = json.load(sys.stdin)
     except Exception:
+        print(common.deny_json(common.MALFORMED_INPUT))  # a guarded call that cannot be read is not let through
         return
     try:
         tool = data.get('tool_name') or ''

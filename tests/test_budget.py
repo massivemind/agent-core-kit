@@ -151,10 +151,12 @@ class NoLocalFolder(unittest.TestCase):
                                              'content': lines(151)}, local)[0], 'deny')
             self.assertFalse(os.path.exists(local))
 
-    def test_garbage_input_never_raises(self):
+    def test_garbage_input_never_raises_and_is_denied(self):
+        # changed with audit item 3: the file-tool guard fails closed, so unreadable input is a deny, not a silent pass
         out = subprocess.run([sys.executable, os.path.join(HOOKS, 'budget.py')], input='not json',
                              capture_output=True, text=True, env=env_for(), timeout=20)
-        self.assertEqual((out.returncode, out.stdout, out.stderr), (0, '', ''))
+        self.assertEqual((out.returncode, out.stderr), (0, ''))
+        self.assertEqual(json.loads(out.stdout)['hookSpecificOutput']['permissionDecision'], 'deny')
 
 
 if __name__ == '__main__':

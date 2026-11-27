@@ -55,7 +55,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ~/.claude/hooks/agent-core/guard.py || true",
+            "command": "python3 ~/.claude/hooks/agent-core/guard.py || { echo 'agent-core: the guard hook failed to run, so this call is denied.' >&2; exit 2; }",
             "timeout": 30
           }
         ]
@@ -65,7 +65,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ~/.claude/hooks/agent-core/budget.py || true",
+            "command": "python3 ~/.claude/hooks/agent-core/budget.py || { echo 'agent-core: the file-tool guard hook failed to run, so this call is denied.' >&2; exit 2; }",
             "timeout": 10
           }
         ]

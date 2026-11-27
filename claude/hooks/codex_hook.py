@@ -13,8 +13,11 @@
 
 Codex sends the same JSON shape as Claude Code for these events (checked on codex-cli 0.163): the shell tool is
 tool_name "Bash" with tool_input.command a string; edits are tool_name "apply_patch" with the raw patch in
-tool_input.command. Decisions go back in Claude's format, which Codex reads. Prints nothing to allow; its own
-errors never block a call (they go to learning/hook-errors.log).
+tool_input.command. Decisions go back in Claude's format, which Codex reads. Prints nothing to allow.
+
+pre-bash and pre-patch are guards and fail closed: input that is not JSON, a guard script that crashes or prints
+nothing after failing, a timeout, or the adapter's own error prints a deny. stop, session-start and prompt are
+advisory and fail open: their errors print nothing. Every error goes to learning/hook-errors.log.
 """
 import json
 import os
@@ -30,9 +33,20 @@ FILE_OP = re.compile(r'^\*\*\* (Add|Update|Delete) File: (.+)$')
 MOVE_TO = re.compile(r'^\*\*\* Move to: (.+)$')
 
 
-def run(script, payload, extra_env=None):
+GUARDED = ('pre-bash', 'pre-patch')  # fail closed; every other mode is advisory and fails open
+
+
+class GuardFailed(Exception):
+    pass
+
+
+def run(script, payload, extra_env=None, guard=False):
+    """The script's decision (stdout). guard=True: a script that exits non-zero without a decision raises GuardFailed,
+    so the caller denies instead of reading the silence as an allow."""
     out = subprocess.run([sys.executable, os.path.join(HERE, script)], input=json.dumps(payload), capture_output=True,
                          text=True, timeout=20, env=dict(os.environ, **(extra_env or {})))
+    if guard and out.returncode != 0 and not out.stdout.strip():
+        raise GuardFailed('%s exited %d without a decision: %s' % (script, out.returncode, out.stderr.strip()[-300:]))
     return out.stdout.strip()
 
 
@@ -78,8 +92,7 @@ def apply_hunks(old, hunks):
 
 
 def deny(reason):
-    return json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
-                                              'permissionDecisionReason': 'agent-core: ' + reason}})
+    return common.deny_json(reason)
 
 
 def pre_patch(data):
@@ -100,7 +113,8 @@ def pre_patch(data):
                 new = apply_hunks(common.read(os.path.join(cwd, os.path.expanduser(source or path))), hunks)
             except OSError:
                 new = '\n'.join(t for h in hunks for k, t in h if k == '+')
-        out = run('budget.py', {'tool_name': 'Write', 'tool_input': {'file_path': full, 'content': new}, 'cwd': cwd})
+        out = run('budget.py', {'tool_name': 'Write', 'tool_input': {'file_path': full, 'content': new}, 'cwd': cwd},
+                  guard=True)
         if out:
             return out
     return ''
@@ -157,10 +171,12 @@ def main():
     try:
         data = json.load(sys.stdin)
     except Exception:
+        if mode in GUARDED:
+            print(deny(common.MALFORMED_INPUT))
         return
     try:
         if mode == 'pre-bash':
-            out = run('guard.py', data, {'AGENT_CORE_TOOL': 'codex'}) if data.get('tool_name') == 'Bash' else ''
+            out = run('guard.py', data, {'AGENT_CORE_TOOL': 'codex'}, guard=True) if data.get('tool_name') == 'Bash' else ''
         elif mode == 'pre-patch':
             out = pre_patch(data) if data.get('tool_name') == 'apply_patch' else ''
         elif mode == 'stop':
@@ -175,6 +191,8 @@ def main():
             print(out)
     except Exception as exc:
         common.log_error('codex_hook ' + mode, exc)
+        if mode in GUARDED:
+            print(deny('The guard could not check this call, so it is denied. See the hook error log.'))
 
 
 if __name__ == '__main__':

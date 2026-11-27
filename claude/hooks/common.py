@@ -168,6 +168,15 @@ def protected_re():
     return re.compile(r'(^|[/=:])(' + '|'.join(sorted(set(names))) + r')(/|$)')
 
 
+MALFORMED_INPUT = 'The hook input is not valid JSON, so this call cannot be checked; it is denied.'
+
+
+def deny_json(reason):
+    """A PreToolUse deny decision in Claude Code's format, which Codex reads too."""
+    return json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                              'permissionDecisionReason': 'agent-core: ' + reason}})
+
+
 PROTECTED_MSG = ('This writes to a protected folder (protected_dirs in config), which is read-only unless %s says '
                  'otherwise. Prove the change on a scratch copy first.')
 
