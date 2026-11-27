@@ -442,19 +442,24 @@ def build_core_dir():
     write_bytes(os.path.join(BUILD, 'claude', 'local-dir'), (common.LOCAL + '\n').encode('utf-8'))
 
 
+FILE_TOOLS = ('Edit', 'Write', 'MultiEdit', 'NotebookEdit')  # every Claude Code tool that writes a file
+
+
 def protected_rules(dirs):
-    """Deny rules keeping agents from editing the user's read-only data folders (config protected_dirs)."""
+    """Deny rules keeping every file-writing tool out of the user's read-only data folders (config protected_dirs).
+    budget.py checks the same folders on each call, with symlinks resolved."""
     rules = []
     for d in ([dirs] if isinstance(dirs, str) else (dirs or [])):
         d = str(d).strip().rstrip('/')
         if not d or d in ('~', '/'):
             continue
         if d.startswith('~'):
-            rules.append('Edit(%s/**)' % d)
+            spec = '%s/**' % d
         elif d.startswith('/'):
-            rules.append('Edit(/%s/**)' % d)
+            spec = '/%s/**' % d
         else:
-            rules.append('Edit(**/%s/**)' % d.strip('/'))
+            spec = '**/%s/**' % d.strip('/')
+        rules += ['%s(%s)' % (tool, spec) for tool in FILE_TOOLS]
     return dedupe(rules)
 
 

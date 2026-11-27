@@ -3,7 +3,8 @@
 
   codex_hook.py pre-bash        PreToolUse Bash -> guard.py (deny with the alternative; a lone rm -r becomes trash.py),
                                 as tool codex for the .agent-lane check
-  codex_hook.py pre-patch       PreToolUse apply_patch -> budget.py, once per file the patch touches
+  codex_hook.py pre-patch       PreToolUse apply_patch: every path it adds, updates, deletes or moves (source and
+                                destination) against config protected_dirs, then budget.py, once per file it writes
   codex_hook.py stop            Stop -> stop_steps.py, with Codex update_plan calls read as the task list; does nothing
                                 when config stop_hook is false
   codex_hook.py session-start   SessionStart -> session_start.py (plain stdout becomes developer context)
@@ -36,18 +37,20 @@ def run(script, payload, extra_env=None):
 
 
 def patch_files(patch):
-    """[(op, path, hunks)] from an apply_patch body; hunks are lists of (' '|'-'|'+', text)."""
+    """[(op, path, hunks, source)] from an apply_patch body; hunks are lists of (' '|'-'|'+', text). source is the
+    path a Move to: leaves (the file is removed there), else None."""
     files, cur = [], None
     for line in patch.split('\n'):
         m = FILE_OP.match(line)
         if m:
-            cur = [m.group(1), m.group(2).strip(), [[]]]
+            cur = [m.group(1), m.group(2).strip(), [[]], None]
             files.append(cur)
             continue
         if cur is None or line.startswith('*** End'):
             continue
         m = MOVE_TO.match(line)
         if m:
+            cur[3] = cur[3] or cur[1]
             cur[1] = m.group(1).strip()
         elif line.startswith('@@'):
             cur[2].append([])
@@ -55,7 +58,7 @@ def patch_files(patch):
             cur[2][-1].append((line[0], line[1:]))
         elif line == '':
             cur[2][-1].append((' ', ''))
-    return [(op, path, [h for h in hunks if h]) for op, path, hunks in files]
+    return [(op, path, [h for h in hunks if h], source) for op, path, hunks, source in files]
 
 
 def apply_hunks(old, hunks):
@@ -74,10 +77,19 @@ def apply_hunks(old, hunks):
     return '\n'.join(lines)
 
 
+def deny(reason):
+    return json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                              'permissionDecisionReason': 'agent-core: ' + reason}})
+
+
 def pre_patch(data):
     patch = str((data.get('tool_input') or {}).get('command') or '')
     cwd = data.get('cwd') or os.getcwd()
-    for op, path, hunks in patch_files(patch):
+    files = patch_files(patch)
+    for op, path, hunks, source in files:  # every path the patch writes, deletes or moves away from
+        if any(p and common.protected_hit(p, cwd) for p in (path, source)):
+            return deny(common.PROTECTED_MSG % common.user())
+    for op, path, hunks, source in files:
         if op == 'Delete':
             continue
         full = os.path.join(cwd, os.path.expanduser(path))
@@ -85,7 +97,7 @@ def pre_patch(data):
             new = '\n'.join(t for k, t in (hunks[0] if hunks else []) if k == '+') + '\n'
         else:
             try:
-                new = apply_hunks(common.read(full), hunks)
+                new = apply_hunks(common.read(os.path.join(cwd, os.path.expanduser(source or path))), hunks)
             except OSError:
                 new = '\n'.join(t for h in hunks for k, t in h if k == '+')
         out = run('budget.py', {'tool_name': 'Write', 'tool_input': {'file_path': full, 'content': new}, 'cwd': cwd})

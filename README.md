@@ -176,6 +176,8 @@ A PreToolUse hook parses every shell command (quotes, pipes, `bash -c`, heredocs
 
 Write paths the guard cannot resolve as one known word are held whenever protected folders are configured. Known unquoted paths pass only when their exact value is one nonempty word without shell whitespace or globs and IFS has not changed. A `$TMPDIR` or `$(mktemp ...)` spelling alone does not prove a delete is outside protected data; use a literal verified temp path instead.
 
+The same folders are closed to the file tools. `install.sh --sync` writes an `Edit`, `Write`, `MultiEdit` and `NotebookEdit` deny rule for every `protected_dirs` entry, and the file-tool hook (`budget.py`) checks every Claude Code file write and every path of a Codex `apply_patch` (added, updated, deleted, and both ends of a move) against them, as written and with symlinks resolved.
+
 Two more hooks guard the instruction files. The budget hook denies edits that add log entries to an instruction file or push it past its line budget: the rulebook 120 lines, each adapter 60, a repo's AGENTS.md 150, a CLAUDE.md that imports AGENTS.md 40, each `.claude/rules` file 80. The Stop hook pushes back once when a turn ends by handing work to you that the agent could do.
 
 A guard exception prints a denial and logs to `local/learning/hook-errors.log`. A timeout or killed guard process can still let the call through because the outer hook uses `|| true`. Neither layer covers commands run inside scripts (`bash x.sh`, `python -c`), MCP tools other than SQL ones, or hosted tools. The hooks stop accidents, not a determined agent: an agent with shell access can edit `local/config.json` or `local/AGENTS.md` like any other file, so review what your agents change there.
@@ -211,7 +213,7 @@ Hooks capture corrections in both tools without being asked. `/learn review` min
 |---|---|---|
 | `user_name` | `""` | How instructions and hook messages address you. Empty reads as "the user". |
 | `projects_root` | `""` | The folder holding your repos. The pre-commit hook is installed there and `/worktree` puts worktrees there. Empty switches both off and worktrees go next to their repo. |
-| `protected_dirs` | `[]` | Read-only data. A bare name (`client-exports`) matches that folder name anywhere; a path (`~/clients/acme/data`) also protects its parent folders from moves and deletes. Include path entries for actual locations and symlink aliases you use. |
+| `protected_dirs` | `[]` | Read-only data, for shell commands, every file-writing tool and Codex patches. A bare name (`client-exports`) matches that folder name anywhere; a path (`~/clients/acme/data`) also protects its parent folders from moves and deletes. Include path entries for actual locations and symlink aliases you use. |
 | `protected_supabase` | `{}` | Supabase project ref mapped to a one-line note. Schema changes are denied unless they go through `scripts/deploy`. |
 | `gated_models` | `["fable"]` | Subagent models that need your yes. Claude Code asks you before spawning one, the `advisor` agent included. |
 | `stop_hook` | `true` | The Stop hook pushes back once when a turn ends by handing work to you. |
