@@ -16,8 +16,10 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from helpers import HOOKS, env_for, make_local  # noqa: E402
+from helpers import CORE, HOOKS, LOCAL, env_for, make_local  # noqa: E402
 
+os.environ['AGENT_CORE_DIR'] = CORE  # the in-process import sees the same kit and local/ as the other suites
+os.environ['AGENT_CORE_LOCAL'] = LOCAL
 sys.path.insert(0, HOOKS)
 import codex_hook  # noqa: E402
 
