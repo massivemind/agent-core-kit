@@ -5,8 +5,9 @@ Codex patches.
 Blocks every write into a folder from config protected_dirs (the path as written and with symlinks resolved), an
 edit that puts an instruction file over its line budget (unless the edit shrinks the file) or adds build-log or
 status entries, and direct edits to the generated global files. Prints nothing to allow.
-Fails closed for the protected-folder check (input that is not JSON, or its own error, denies the write); the budget
-and log-entry checks are advisory, so their own errors never block an edit.
+Fails closed for the protected-folder check (input that is not JSON, a local/config.json that exists but cannot be
+read, or its own error, denies the write; only a repair of config.json itself goes through); the budget and log-entry
+checks are advisory, so their own errors never block an edit.
 """
 import os
 import sys
@@ -49,6 +50,9 @@ def check(data):
         path = tool_input.get('file_path') or tool_input.get('notebook_path') or ''
         if not path:
             return ''
+        broken = common.config_error()  # a config.json that cannot be read: no write but its repair
+        if broken:
+            return '' if common.is_config_file(path, data.get('cwd')) else deny(broken)
         if common.protected_hit(path, data.get('cwd')):
             return deny(common.PROTECTED_MSG % common.user())
     except Exception as exc:

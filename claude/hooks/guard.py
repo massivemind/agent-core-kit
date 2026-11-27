@@ -22,7 +22,8 @@ one real passing review plus passing tests on the same head when config pr_gate 
 The one decision that is not a deny: spawning a subagent on a model listed in config gated_models (and the advisor
 agent) returns "ask", so Claude Code prompts the user; that prompt also appears in bypass mode.
 Prints a decision as JSON, or nothing to let the call through.
-Its own errors deny the call and go to learning/hook-errors.log; so does hook input that is not valid JSON.
+Its own errors deny the call and go to learning/hook-errors.log; so does hook input that is not valid JSON, and so
+does every Bash, Agent and SQL call while local/config.json exists but cannot be read (one line names the file).
 """
 import fnmatch
 import glob
@@ -4323,7 +4324,9 @@ def main_body():
         tool = data.get('tool_name') or ''
         tool_input = data.get('tool_input') or {}
         result = None
-        if tool == 'Bash':
+        if common.config_error() and (tool in ('Bash', 'Agent', 'Task') or SQL_MCP.match(tool)):
+            result = 'deny', common.config_error()  # fail closed: the protected folders and models are unknown
+        elif tool == 'Bash':
             STATE['cwd'] = str(data.get('cwd') or os.getcwd())
             command = str(tool_input.get('command') or '')
             result = check_script(command)

@@ -233,6 +233,9 @@ def pre_patch(data):
         return deny(UNREADABLE_PATCH % exc)
     if not files:
         return deny(UNREADABLE_PATCH % 'it names no file')
+    broken = common.config_error()  # a config.json that cannot be read: no patch but its repair
+    if broken and not all(common.is_config_file(p, cwd) for op, path, hunks, source in files for p in (path, source) if p):
+        return deny(broken)
     for op, path, hunks, source in files:  # every path the patch writes, deletes or moves away from
         if any(p and _protected(p, cwd) for p in (path, source)):
             return deny(common.PROTECTED_MSG % common.user())

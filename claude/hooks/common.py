@@ -77,6 +77,7 @@ DEFAULTS = {
     'learning': {'retention_days': 90},
 }
 _CONFIG = None
+_CONFIG_ERROR = None
 
 
 def tilde(path):
@@ -96,15 +97,24 @@ def kit_cmd(rel, interpreter=None):
 def config(reload=False):
     """DEFAULTS merged with LOCAL/config.json (one level deep for dict values). A list-valued key given as one string
     becomes a one-item list (protected_dirs: "exports" is ["exports"]). Never raises."""
-    global _CONFIG
+    global _CONFIG, _CONFIG_ERROR
     if _CONFIG is not None and not reload:
         return _CONFIG
     out = json.loads(json.dumps(DEFAULTS))
+    _CONFIG_ERROR = None
     try:
         with open(CONFIG_PATH, encoding='utf-8') as fh:
             mine = json.load(fh)
-    except (OSError, ValueError):
-        mine = {}
+    except FileNotFoundError:
+        mine = {}  # no config at all: the defaults
+        if os.path.lexists(CONFIG_PATH):
+            _CONFIG_ERROR = 'is a link to a file that does not exist'
+    except ValueError as exc:  # not JSON, or not UTF-8
+        mine, _CONFIG_ERROR = {}, 'is not valid JSON (%s)' % str(exc).splitlines()[0][:120]
+    except OSError as exc:
+        mine, _CONFIG_ERROR = {}, 'cannot be read (%s)' % (exc.strerror or type(exc).__name__)
+    if not isinstance(mine, dict):
+        mine, _CONFIG_ERROR = {}, 'is not a JSON object'
     for key, value in (mine.items() if isinstance(mine, dict) else []):
         if key.startswith('_'):
             continue
@@ -125,6 +135,28 @@ def config(reload=False):
             out[key] = value
     _CONFIG = out
     return out
+
+
+CONFIG_UNREADABLE = ('%s %s, so the guards cannot tell which folders, databases and models it protects; this call is '
+                     'denied. Fix the file (check it with: python3 -m json.tool %s); editing it with the file tools is '
+                     'allowed.')
+
+
+def config_error():
+    """For the guards (guard.py, budget.py, the Codex pre-bash and pre-patch modes): one line naming local/config.json
+    and why it cannot be used, when it exists but is not readable JSON object; else None. The advisory hooks ignore it
+    and run on the defaults."""
+    config()
+    if _CONFIG_ERROR is None:
+        return None
+    return CONFIG_UNREADABLE % (CONFIG_PATH, _CONFIG_ERROR, shlex.quote(CONFIG_PATH))
+
+
+def is_config_file(path, cwd=None):
+    """True when a file-tool path is local/config.json itself (as written or through links): the one write a guard
+    lets through while that file is broken, so it can be repaired."""
+    full = os.path.abspath(os.path.join(cwd or os.getcwd(), os.path.expanduser(str(path))))
+    return full == os.path.abspath(CONFIG_PATH) or os.path.realpath(full) == os.path.realpath(CONFIG_PATH)
 
 
 def _fits(key, value):
