@@ -38,6 +38,8 @@ export AGENT_CORE_DIR="$CORE"
 export AGENT_CORE_LOCAL="$LOCAL"
 PY=""
 BK=""
+JOURNAL=""
+CODEX_WAITS=""
 
 tilde() {
   local rest
@@ -141,12 +143,58 @@ copy_managed() {
 }
 
 git_hooks() {
-  "$PY" "$CORE/bin/git_hooks.py" "$1" -q || true
+  if [ "$1" = install ]; then
+    "$PY" "$CORE/bin/git_hooks.py" install -q || die "the git pre-commit hook could not be installed (see above)"
+  else
+    "$PY" "$CORE/bin/git_hooks.py" "$1" -q || true
+  fi
 }
 
 new_backup_dir() {
   BK="$LOCAL/backups/$(date +%Y%m%d-%H%M%S)"
   export AGENT_CORE_BACKUP="$BK"
+}
+
+# The install is one transaction. Everything is validated and built before the first change; from begin_transaction
+# on, every file the kit changes is journaled (AGENT_CORE_JOURNAL), and any failure (a failed step, a missing
+# control at the final check) puts all of it back and exits non-zero. Only a passing final check reports success.
+begin_transaction() {
+  mkdir -p "$LOCAL/backups"
+  JOURNAL="$(mktemp -d "$LOCAL/backups/.journal-XXXXXX")" || die "could not create the install journal; nothing was changed"
+  export AGENT_CORE_JOURNAL="$JOURNAL"
+  trap 'abort_transaction $?' EXIT
+}
+
+abort_transaction() {
+  local rc="$1"
+  trap - EXIT
+  if [ -n "$JOURNAL" ]; then
+    [ "$rc" -ne 0 ] || rc=1
+    echo "agent-core: the install did not finish, so everything it changed is being put back" >&2
+    if "$PY" "$CORE/bin/build.py" --rollback "$JOURNAL"; then
+      echo "agent-core: rolled back; your setup is as it was before this run. Nothing was installed." >&2
+    else
+      echo "agent-core: the rollback could not put everything back (see above). Backups: $(tilde "$LOCAL/backups")" >&2
+    fi
+  fi
+  exit "$rc"
+}
+
+commit_transaction() {
+  trap - EXIT
+  "$PY" "$CORE/bin/build.py" --commit "$JOURNAL" >/dev/null 2>&1 || true
+  JOURNAL=""
+  unset AGENT_CORE_JOURNAL
+}
+
+final_check() {
+  local rc=0
+  "$PY" "$CORE/bin/build.py" --check --after-install || rc=$?
+  case "$rc" in
+    0) CODEX_WAITS="" ;;
+    3) CODEX_WAITS=1 ;;
+    *) die "the final check found installed controls missing (see above)" ;;
+  esac
 }
 
 first_install() {
@@ -155,16 +203,18 @@ first_install() {
   "$PY" "$CORE/bin/build.py" --validate || die "nothing was changed"
   echo "1/7  Setting up your local folder ($(tilde "$LOCAL"))"
   ensure_local
-  echo "2/7  Backing up the files the kit will change"
+  echo "2/7  Checking your settings and building"
+  "$PY" "$CORE/bin/build.py" --validate || die "nothing was installed"
+  build
+  echo "3/7  Backing up the files the kit will change"
+  begin_transaction
   snapshot
   if [ "$clean" = "clean" ]; then
-    echo "3/7  Moving your existing ~/.claude agents, skills, commands, rules and hooks into the backup (--clean-slate)"
+    echo "4/7  Moving your existing ~/.claude agents, skills, commands, rules and hooks into the backup (--clean-slate)"
     build --clean-slate
   else
-    echo "3/7  Leaving your existing agents, skills, commands, rules and hooks where they are"
+    echo "4/7  Leaving your existing agents, skills, commands, rules and hooks where they are"
   fi
-  echo "4/7  Building"
-  build
   echo "5/7  Installing instructions, subagents, hooks and skills"
   copy_managed
   echo "6/7  Merging settings and installing the git pre-commit hook"
@@ -175,10 +225,14 @@ first_install() {
   fi
   git_hooks install
   echo "7/7  Checking"
-  "$PY" "$CORE/bin/build.py" --check || true
+  final_check
+  commit_transaction
+  if [ -n "$CODEX_WAITS" ]; then
+    printf '\nInstalled for Claude Code. The Codex files above wait until no Codex process runs: quit Codex, then run: bash %s/install.sh --sync\n' "$KIT_T"
+  else
+    printf '\nInstalled.\n'
+  fi
   cat <<MSG
-
-Installed.
 
 Next:
   1. Start a new Claude Code session so the hooks and subagents load.
@@ -213,15 +267,22 @@ sync_install() {
     echo "note: the installed hooks pointed at the personal folder $RECORDED_LOCAL; they now point at $LOCAL"
   fi
   ensure_local
+  "$PY" "$CORE/bin/build.py" --validate || die "nothing was changed"
   build
+  begin_transaction
   copy_managed
   build --merge-settings keep
   git_hooks install
-  "$PY" "$CORE/bin/build.py" --check || true
+  final_check
+  commit_transaction
   if [ -d "$BK" ]; then
     echo "Backup of what was replaced: $(tilde "$BK") (restore: bash $KIT_T/install.sh --restore $(basename "$BK"))"
   fi
-  echo "Synced. Changes to hooks, subagents and instructions apply from the next session."
+  if [ -n "$CODEX_WAITS" ]; then
+    echo "Synced for Claude Code. The Codex files above wait until no Codex process runs: quit Codex, then run: bash $KIT_T/install.sh --sync"
+  else
+    echo "Synced. Changes to hooks, subagents and instructions apply from the next session."
+  fi
 }
 
 check_install() {

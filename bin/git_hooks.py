@@ -97,6 +97,7 @@ def common_dir(repo):
 
 
 def write_exec(path, text):
+    common.journal_before(path)  # during install.sh a failed run puts the hook back
     with open(path, 'w') as fh:
         fh.write(text)
     os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -164,6 +165,7 @@ def install(repo, adopt=False):
     gdir = common_dir(repo)
     if not gdir:
         return 'skip (not a repo)'
+    common.journal_before(os.path.join(gdir, 'config'))  # git config --local below; a failed install.sh puts it back
     configured, saved = hooks_path(repo)
     own = os.path.join(gdir, OWN_DIR)
     if configured and os.path.abspath(configured) != own:
@@ -183,6 +185,7 @@ def install(repo, adopt=False):
                         and os.access(os.path.join(orig_dir, n), os.X_OK))
         for name in os.listdir(own):
             if name not in wanted and is_forwarder(os.path.join(own, name)):
+                common.journal_before(os.path.join(own, name))
                 os.unlink(os.path.join(own, name))  # a forwarder we generated for a hook the repo no longer has
         for name in wanted:
             write_exec(os.path.join(own, name), FORWARD % (prelude, name))
@@ -201,9 +204,13 @@ def install(repo, adopt=False):
         keep = os.path.join(hooks, ORIG)
         if os.path.exists(keep):  # a saved original is never overwritten: it steps aside for the newer hook
             older = unique_path('%s.%s' % (keep, time.strftime('%Y%m%d-%H%M%S')))
+            common.journal_before(keep)
+            common.journal_before(older)
             os.replace(keep, older)
             note = (' (the hook that replaced ours is chained now; the one saved earlier moved to hooks/%s)'
                     % os.path.basename(older))
+        common.journal_before(target)
+        common.journal_before(keep)
         os.replace(target, keep)
     os.makedirs(hooks, exist_ok=True)
     write_exec(target, PLAIN % (MARK, ORIG, check_snippet(), ORIG))

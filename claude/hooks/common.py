@@ -239,6 +239,78 @@ def read(path):
         return fh.read()
 
 
+# ---------------------------------------------------------------- install journal (rollback of a failed install)
+
+JOURNAL_INDEX = 'journal.jsonl'
+_JOURNALED = {}
+
+
+def _journal_seen(jdir):
+    seen = _JOURNALED.get(jdir)
+    if seen is None:
+        seen = set()
+        try:
+            with open(os.path.join(jdir, JOURNAL_INDEX), encoding='utf-8') as fh:
+                for line in fh:
+                    try:
+                        seen.add(json.loads(line)['path'])
+                    except (ValueError, KeyError, TypeError):
+                        pass
+        except OSError:
+            pass
+        _JOURNALED[jdir] = seen
+    return seen
+
+
+def _journal_add(jdir, entry):
+    with open(os.path.join(jdir, JOURNAL_INDEX), 'a', encoding='utf-8') as fh:
+        fh.write(json.dumps(entry) + '\n')
+    _journal_seen(jdir).add(entry.get('path'))
+
+
+def journal_before(path):
+    """Before an install step changes path, keep what is there now in this run's journal (AGENT_CORE_JOURNAL), once
+    per path, so a failed install can put it back: the file's bytes and mode, a symlink's target, or that nothing was
+    there (folders the run creates included). Without a journal this does nothing."""
+    jdir = os.environ.get('AGENT_CORE_JOURNAL')
+    if not jdir:
+        return
+    path = os.path.abspath(path)
+    seen = _journal_seen(jdir)
+    missing, parent = [], os.path.dirname(path)
+    while parent and parent != os.path.dirname(parent) and not os.path.lexists(parent):
+        missing.append(parent)
+        parent = os.path.dirname(parent)
+    for d in reversed(missing):
+        if d not in seen:
+            _journal_add(jdir, {'path': d, 'kind': 'absent'})
+    if path in seen:
+        return
+    if os.path.islink(path):
+        entry = {'path': path, 'kind': 'link', 'target': os.readlink(path)}
+    elif os.path.isfile(path):
+        os.makedirs(os.path.join(jdir, 'files'), exist_ok=True)
+        copy = '%d-%d' % (os.getpid(), len(seen))
+        with open(path, 'rb') as src, open(os.path.join(jdir, 'files', copy), 'wb') as dst:
+            dst.write(src.read())
+        entry = {'path': path, 'kind': 'file', 'copy': copy, 'mode': os.stat(path).st_mode & 0o7777}
+    elif os.path.isdir(path):
+        entry = {'path': path, 'kind': 'dir'}
+    else:
+        entry = {'path': path, 'kind': 'absent'}
+    _journal_add(jdir, entry)
+
+
+def journal_move(src, dst):
+    """Before a whole file or folder moves (into a backup): note the move, so a rollback moves it back."""
+    jdir = os.environ.get('AGENT_CORE_JOURNAL')
+    if not jdir:
+        return
+    journal_before(dst)  # records the backup folders the move creates
+    _journal_add(jdir, {'path': '%s -> %s' % (src, dst), 'kind': 'move', 'src': os.path.abspath(src),
+                        'dst': os.path.abspath(dst)})
+
+
 def count_lines(text):
     return text.count('\n') + (1 if text and not text.endswith('\n') else 0)
 
