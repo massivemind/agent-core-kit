@@ -112,5 +112,63 @@ class StripDepth(unittest.TestCase):
                 self.assertIn('protected folder', why)
 
 
+class SlashRuns(unittest.TestCase):
+    """A run of slashes in a header (review AGENT-CORE-KIT-FIX-REVIEW-4, first MEDIUM): git apply -p<n> counts every
+    slash as one folder and squashes what is left (git's apply.c), GNU patch counts a run once. Each reading below was
+    measured with git 2.47 and GNU patch 2.8 on a scratch copy: a path entry <work>/proj/data, the diffs in <work>."""
+
+    HEADS = {'s1': 'a//proj/data/p.txt', 's2': 'a//proj//data//p.txt', 's3': 'a///proj/data/p.txt',
+             's4': 'x//proj/data/p.txt', 's5': 'x/y//proj/data/p.txt', 's7': 'x//y/proj/data/p.txt'}
+
+    def setUp(self):
+        self.work = tempfile.mkdtemp(prefix='akit-slash-')
+        self.addCleanup(shutil.rmtree, self.work, True)
+        for folder in ('proj/data', 'data', 'x', '.git'):
+            os.makedirs(os.path.join(self.work, folder))
+        files = {'d1.diff': U.format('a//data/p.txt', 'b//data/p.txt'),
+                 'rn.diff': ('diff --git a/x/free.txt b/x/free.txt\nsimilarity index 100%\n'
+                             'rename from y//x/free.txt\nrename to y//proj/data/moved.txt\n')}
+        for tag, name in self.HEADS.items():
+            other = 'b' + name[1:] if name.startswith('a/') else name
+            files[tag + '.diff'] = U.format(name, other)
+            files[tag + 'g.diff'] = git_diff(name, other)
+            files[tag + 'q.diff'] = U.format('"%s"' % name, '"%s"' % other)
+        for name, text in files.items():
+            with open(os.path.join(self.work, name), 'w') as fh:
+                fh.write(text)
+        self.local = make_local({'protected_dirs': [os.path.join(self.work, 'proj', 'data')]})
+        self.addCleanup(shutil.rmtree, self.local, True)
+
+    def decide(self, command):
+        d, out = bash(command, cwd=self.work, local=self.local)
+        return d, (out['hookSpecificOutput']['permissionDecisionReason'] if out else '')
+
+    def test_git_apply_counts_every_slash(self):
+        commands = ['git apply -p%d %s%s.diff' % (depth, tag, form) for tag, depth in (
+            ('s1', 2), ('s2', 2), ('s3', 3), ('s4', 2), ('s5', 3), ('s7', 3)) for form in ('', 'g', 'q')]
+        commands += ['git apply -p 2 s2.diff', 'git apply -vp2 s2.diff', 'git apply -C1 -p2 s2.diff',
+                     'git apply -p1 -p2 s2g.diff', 'git apply -p3 rn.diff', 'git apply --directory=proj -p1 d1.diff',
+                     'git apply --directory proj/ -p1 d1.diff']
+        for command in commands:
+            with self.subTest(command=command):
+                d, why = self.decide(command)
+                self.assertEqual(d, 'deny')
+                self.assertIn('protected folder', why)
+
+    def test_a_reading_that_git_does_not_open_passes(self):
+        # -p1 leaves /proj/data/p.txt, a name git apply refuses; -p3 opens data/p.txt; -p2 of the rename opens /x/free.txt
+        for command in ('git apply -p1 s1.diff', 'git apply -p3 s1.diff', 'git apply -p4 s2.diff', 'git apply -p2 rn.diff'):
+            with self.subTest(command=command):
+                self.assertEqual(self.decide(command), (None, ''))
+
+    def test_gnu_patch_keeps_its_own_rule(self):
+        for command in ('patch -p1 -i s1.diff', 'patch -p1 < s2.diff', 'patch -p1 -i s3q.diff', 'patch -p1 -i s4.diff'):
+            with self.subTest(command=command):
+                self.assertEqual(self.decide(command)[0], 'deny')
+        for command in ('patch -p2 -i s1.diff', 'patch -p2 < s2.diff', 'patch -p2 -i s4.diff'):
+            with self.subTest(command=command):
+                self.assertEqual(self.decide(command), (None, ''))
+
+
 if __name__ == '__main__':
     unittest.main()

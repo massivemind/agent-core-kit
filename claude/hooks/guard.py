@@ -3799,9 +3799,18 @@ def header_names(rest):
     return {name for name in names if name and name != '/dev/null'}
 
 
-def strip_components(name, count):
-    """name less its first count folders, as -p<count> strips it (repeated slashes count once); None when it has
-    fewer, so the applier finds no file under that reading."""
+def strip_components(name, count, every_slash=False):
+    """name less its first count folders, as -p<count> strips it; None when it has fewer, so the applier finds no
+    file under that reading. GNU patch (and tar's --strip-components) count a run of slashes once. git apply counts
+    every slash (find_name_common, find_name_gnu and skip_tree_prefix in git's apply.c) and then squashes the runs
+    left in the rest (squash_slash): every_slash."""
+    if every_slash:
+        for _ in range(count):
+            cut = name.find('/')
+            if cut < 0:
+                return None
+            name = name[cut + 1:]
+        return re.sub('/{2,}', '/', name) or None
     for _ in range(count):
         cut = name.find('/')
         if cut < 0:
@@ -3810,12 +3819,12 @@ def strip_components(name, count):
     return name or None
 
 
-def diff_paths(text, strip='any'):
+def diff_paths(text, strip='any', git=False):
     """The paths a unified, context or git diff names in its file headers, read as the applier reads them: a C-quoted
     name decoded, then the leading folders -p removes. strip: a set of -p depths (git apply -p<n>, patch -p<n>; a
     rename/copy from/to line carries no a/ or b/ prefix, so it loses one folder less, and patch -p0 reads it under a/
     and b/); 'base' for patch without -p (the name as written and its base name); 'any' when the depth is not known
-    (every depth)."""
+    (every depth). git: read as git apply counts -p, every slash one folder (see strip_components)."""
     out = set()
     for line in str(text).split('\n'):
         m = DIFF_PATH.match(line.rstrip('\r'))
@@ -3832,11 +3841,11 @@ def diff_paths(text, strip='any'):
             else:
                 for depth in strip:
                     if renamed:
-                        out.update(p for p in (strip_components(name, max(depth - 1, 0)),
+                        out.update(p for p in (strip_components(name, max(depth - 1, 0), git),
                                                'a/' + name if depth == 0 else None, 'b/' + name if depth == 0 else None)
                                    if p)
                     else:
-                        out.add(strip_components(name, depth))
+                        out.add(strip_components(name, depth, git))
     out.discard(None)
     return out
 
@@ -4022,14 +4031,16 @@ def git_apply_decision(rest, where, tree, redirs, known):
     if not texts:
         return None
     if not known:  # the folder it applies in is unknown: name a path of the diff
-        named = sorted(p for text in texts for p in diff_paths(text, strip_depth(depths, {0, 1})) if p)
+        named = sorted(p for text in texts for p in diff_paths(text, strip_depth(depths, {0, 1}), git=True) if p)
         return lake_deny(Unplaced(literal_path(named[0] if named else '-'), UNKNOWN_FOLDER))
     bases = {b for b in (tree, _repo_root(where), where) if b}
     depth = strip_depth(depths, {0, 1})
     for text in texts:
-        for path in diff_paths(text, depth):
+        for path in diff_paths(text, depth, git=True):
+            if prefix:  # git puts --directory in front of the name and squashes the slashes: a leading one stays inside
+                path = re.sub('/{2,}', '/', prefix.rstrip('/') + '/' + path)
             for base in bases:
-                got = PROTECTED.hit(literal_path(os.path.join(prefix or '', path), base))
+                got = PROTECTED.hit(literal_path(path, base))
                 if got:
                     return lake_deny(got)
     return None
