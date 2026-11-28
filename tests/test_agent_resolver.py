@@ -46,8 +46,12 @@ class Resolver(unittest.TestCase):
     def test_definitions_in_subfolders_of_agents_are_found(self):
         agent_file(os.path.join(self.agents, 'team'), 'nested', 'fable')
         agent_file(os.path.join(self.home, '.claude', 'agents', 'deep', 'er'), 'night-owl', 'claude-fable-5-1')
-        self.assertEqual(self.agent({'subagent_type': 'nested'})[0], 'ask')
-        self.assertEqual(self.agent({'subagent_type': 'night-owl'})[0], 'ask')
+        agent_file(os.path.join(self.agents, 'team'), 'nested-sonnet', 'sonnet')
+        for kind in ('nested', 'night-owl'):  # found and read: the gated-model message, not the unknown-agent one
+            decision, why = self.agent({'subagent_type': kind})
+            self.assertEqual(decision, 'ask', kind)
+            self.assertIn('fable is gated', why, kind)
+        self.assertEqual(self.agent({'subagent_type': 'nested-sonnet'}), (None, ''))  # found, so it is not unknown
 
     def test_a_definition_with_a_byte_order_mark_is_read(self):
         agent_file(self.agents, 'bom', 'fable', bom=True)
@@ -61,8 +65,12 @@ class Resolver(unittest.TestCase):
         version = os.path.join(self.plugins, 'cache', 'market', 'toolbox', '1.2.0')
         agent_file(os.path.join(version, 'agents'), 'helper', 'fable')
         agent_file(os.path.join(version, 'agents', 'review'), 'sec', 'fable')
-        self.assertEqual(self.agent({'subagent_type': 'toolbox:helper'})[0], 'ask')
-        self.assertEqual(self.agent({'subagent_type': 'toolbox:review:sec'})[0], 'ask')
+        agent_file(os.path.join(version, 'agents'), 'quick', 'sonnet')
+        for kind in ('toolbox:helper', 'toolbox:review:sec'):  # the gated-model message, not the unknown-agent one
+            decision, why = self.agent({'subagent_type': kind})
+            self.assertEqual(decision, 'ask', kind)
+            self.assertIn('fable is gated', why, kind)
+        self.assertEqual(self.agent({'subagent_type': 'toolbox:quick'}), (None, ''))  # found in the plugin
 
     def test_plugin_install_paths_and_manifest_agent_lists_are_followed(self):
         root = os.path.join(self.tmp, 'elsewhere', 'kit-plugin')

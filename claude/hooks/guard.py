@@ -82,7 +82,7 @@ PROJECT_HOMES = {'projects', 'project', 'code', 'dev', 'repos', 'src', 'work', '
 # a script whose first command is rm and that has nothing running before or beside it: no heredoc, substitution, redirect,
 # pipe, background job, group or eval (&& and || are fine)
 PLAIN_RM = re.compile(r'^\s*rm\s(?!.*(?:[<>`({]|\$\(|(?<!&)&(?!&)|(?<!\|)\|(?!\|)|\b(?:eval|exec|source)\b))', re.S)
-TEMP_ROOTS = ('/tmp', '/private/tmp', '/var/folders', '/private/var/folders')
+SYSTEM_TEMP_ROOTS = ('/tmp', '/private/tmp', '/var/folders', '/private/var/folders')  # TEMP_ROOTS adds the hook's own
 MAIN_REFS = {'main', 'master', 'refs/heads/main', 'refs/heads/master'}
 GIT_KNOWN = {'add', 'am', 'apply', 'archive', 'bisect', 'blame', 'branch', 'bundle', 'cat-file', 'check-ignore', 'checkout',
              'cherry', 'cherry-pick', 'clean', 'clone', 'commit', 'commit-tree', 'config', 'count-objects', 'credential',
@@ -2271,6 +2271,28 @@ def _in_project(folder):
             break
         folder = up
     return False
+
+
+def own_temp_roots():
+    """The temp folder this hook runs with (the first of TMPDIR, TEMP, TMP that is set, as Python's tempfile picks it;
+    read from the environment, so nothing is written to find it), as written and resolved. Empty when it does not
+    exist or is /, the home folder or a folder above it, projects_root or a folder above it, inside a project, or in a
+    protected folder: a temp setting must never make real work disposable."""
+    own = next((os.environ[n] for n in ('TMPDIR', 'TEMP', 'TMP') if os.environ.get(n)), '')
+    own = os.path.abspath(os.path.expanduser(own)) if own else ''
+    real = os.path.realpath(own) if own and os.path.isdir(own) else ''
+    keep = [os.path.realpath(os.path.expanduser(str(top))) for top in (common.HOME, common.config().get('projects_root'))
+            if top]
+    if (not real or real == '/' or any(k == real or k.startswith(real.rstrip('/') + '/') for k in keep)
+            or _in_project(real) or PROTECTED.hit(operand_value(real, real))):
+        return ()
+    return tuple(dict.fromkeys((own, real)))
+
+
+try:
+    TEMP_ROOTS = SYSTEM_TEMP_ROOTS + tuple(r for r in own_temp_roots() if r not in SYSTEM_TEMP_ROOTS)
+except Exception:  # the system roots alone: an odd environment must not stop the guard from loading
+    TEMP_ROOTS = SYSTEM_TEMP_ROOTS
 
 
 def disposable(target):

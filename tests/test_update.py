@@ -111,6 +111,13 @@ class Update(Sandbox):
                 self.assertIn('is not a tag name', out.stdout)
                 self.assertEqual(self.git(self.kit, 'rev-parse', 'HEAD'), self.v1)
 
+    def test_a_tag_only_this_checkout_has_is_refused_by_name(self):
+        self.git(self.kit, 'tag', 'local-only', self.v1)  # never pushed: origin cannot vouch for it
+        out = self.install('--update', 'local-only', '--confirm', self.v1)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn('tag local-only exists only in this checkout, not on origin', out.stdout)
+        self.assertEqual(self.git(self.kit, 'rev-parse', 'HEAD'), self.v1)
+
     def test_a_tag_that_moved_upstream_says_so(self):
         upstream = os.path.join(self.tmp, 'upstream')
         self.git(upstream, 'tag', '-f', 'v1', self.v2)

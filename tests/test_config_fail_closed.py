@@ -102,6 +102,24 @@ class BrokenConfig(unittest.TestCase):
         out = self.codex('pre-bash', {'tool_name': 'Bash', 'tool_input': {'command': 'ls'}, 'cwd': self.tmp})
         self.assertEqual(decision(out), 'deny')
 
+    def test_a_codex_patch_of_any_other_file_is_denied_while_the_config_is_broken(self):
+        """Not only a patch into a protected folder: an unprotected delete, add or update is denied too, with the
+        config line, because which folders are protected is unknown."""
+        self.breaks('truncated')
+        with open(os.path.join(self.tmp, 'plain', 'x.txt'), 'w') as fh:
+            fh.write('one\n')
+        for body in ('*** Begin Patch\n*** Delete File: plain/x.txt\n*** End Patch\n',
+                     '*** Begin Patch\n*** Update File: plain/x.txt\n@@\n-one\n+uno\n*** End Patch\n',
+                     '*** Begin Patch\n*** Add File: plain/y.txt\n+hi\n*** End Patch\n'):
+            with self.subTest(body=body):
+                out = self.codex('pre-patch', {'tool_name': 'apply_patch', 'tool_input': {'command': body},
+                                               'cwd': self.tmp})
+                self.assertEqual(decision(out), 'deny')
+                self.assertIn(self.cfg, reason(out))
+        repair = '*** Begin Patch\n*** Update File: %s\n@@\n-x\n+y\n*** End Patch\n' % self.cfg
+        self.assertIsNone(decision(self.codex('pre-patch', {'tool_name': 'apply_patch', 'cwd': self.tmp,
+                                                            'tool_input': {'command': repair}})))
+
     def test_repairing_the_file_itself_is_let_through(self):
         self.breaks('truncated')
         self.assertIsNone(decision(self.write(self.cfg)))

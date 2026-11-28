@@ -158,6 +158,28 @@ class HiddenRecursiveDeletes(Cases):
         self.denied(['rm -rf %s/link/x && true' % base, 'rm -rf %s/link/* && true' % base])  # named under temp, but it leads out
         self.never_direct(['rm -rf %s/link/x' % base])
 
+    def test_the_hooks_own_temp_folder_is_a_temp_root_only_when_it_is_safe(self):
+        """A TMPDIR outside /tmp counts as temp (rm -rf there passes), but never when it is the home folder, a project
+        or a protected folder: a temp setting must not make real work disposable."""
+        top = os.path.realpath(tempfile.mkdtemp(prefix='akit-tmproot-', dir='/var/tmp'))  # not a system temp root
+        self.addCleanup(shutil.rmtree, top, ignore_errors=True)
+        plain, home, project, lake = (os.path.join(top, n) for n in ('plain', 'home', 'project', 'lake-data'))
+        for folder in (plain, home, os.path.join(project, '.git'), lake):
+            os.makedirs(folder)
+        for folder in (plain, home, project, lake):
+            os.makedirs(os.path.join(folder, 'x'))
+
+        def run(tmp, extra=None):
+            return bash('rm -rf %s/x' % tmp, cwd=WORK, env=dict({'TMPDIR': tmp}, **(extra or {})))
+
+        self.assertEqual(run(plain), (None, None))  # a plain folder of its own: temp
+        for tmp, extra in ((home, {'HOME': home}), (top, {'HOME': home}), (project, None), (lake, None)):
+            with self.subTest(tmp=tmp):
+                decision, out = run(tmp, extra)
+                self.assertIn(decision, ('deny', 'allow'), tmp)
+                if decision == 'allow':
+                    self.assertTrue(out['hookSpecificOutput']['updatedInput']['command'].startswith(guard.TRASH))
+
     def test_shell_keywords_and_wrappers_do_not_hide_the_command(self):
         self.denied(['for d in a b; do rm -rf ~/proj; done', 'if true; then rm -rf ~/proj; fi', 'while true; do rm -rf ~/proj; done',
                      'true || rm -rf ~/proj', 'timeout 5 rm -rf ~/proj', 'sudo -u root rm -rf ~/proj', 'nice -n 5 rm -rf ~/proj',
