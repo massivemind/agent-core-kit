@@ -172,7 +172,7 @@ gh pr comment 7 -b 'Fixed the P1, rerunning the review'
 git push --force-w origin feat
 
 # Shell writers whose targets sit outside the protected folders
-tar -xzf a.tgz -C build
+tar -czf build/out.tgz src
 curl -fsSLo out.json https://example.invalid/x
 wget -qO- https://example.invalid/x
 git apply --check fix.diff

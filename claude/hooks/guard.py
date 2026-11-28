@@ -293,9 +293,10 @@ class Protected:
                 return links
         return 0
 
-    def write_deny(self, token):
-        """The deny for a write to token: in a protected folder, or through a hard link a protected folder may share."""
-        if self.hit(token):
+    def write_deny(self, token, ancestor=False):
+        """The deny for a write to token: in a protected folder, or through a hard link a protected folder may share.
+        ancestor: the write also removes what token holds (rm -r), so a folder that holds a protected path counts."""
+        if self.hit(token, ancestor):
             return 'deny', MSG['lake']
         links = self.linked(token)
         return ('deny', MSG['hardlink'] % links) if links else None
@@ -446,6 +447,10 @@ MSG = {
                        'folder (protected_dirs in config) cannot be checked; it is denied. Name the input and the '
                        'target folder on the command line (a patch file, -C/-d <folder>, -o <file>), outside the '
                        'protected folders.'),
+    'tar_unlisted': ('tar extracts the members of an archive the guard cannot list (%s: a pipe or stdin, a file that '
+                     'is not there yet, or a format Python cannot read), so whether one lands in a protected folder '
+                     '(protected_dirs in config) cannot be checked; it is denied. Save the archive to a file in its own '
+                     'command first, then extract that file by name: tar -xf <file> -C <folder>.'),
     'apply': ('Do not apply learning-loop proposals yourself. Leave them in ' + PROPOSALS + ' for ' + USER_S +
               ' review and tell ' + USER + ' how many are waiting.'),
     'gated': ('Claude Code asks you before spawning this subagent because %s is gated in local/config.json '
@@ -2418,7 +2423,7 @@ def destination(args, value_letters):
 
 def inplace_files(prog, args):
     """The files sed -i / perl -i would rewrite: positionals after the script, not the script itself."""
-    if prog == 'sed':
+    if prog in SED_NAMES:
         return [args[k] for k in sed_arguments(args)[3]]
     files, script_seen, k = [], False, 0
     while k < len(args):
@@ -3350,9 +3355,18 @@ def analyze_command(toks, depth, raw=None, mutations=None):
             return 'deny', MSG['lake']
         return move_decision(dest, sources, depth)
     if prog in ('cp', 'rsync', 'ditto', 'install', 'scp'):
-        dest, p = destination(args, 'te' if prog == 'rsync' else ('PioFclSJ' if prog == 'scp' else 't'))
+        dest, p = destination(args, {'rsync': 'BeT@fM', 'scp': 'PioFclSJ', 'install': 'gmoSt'}.get(prog, 't'))
         if dest and PROTECTED.hit(dest) and (prog != 'scp' or not re.match(r'^[^/]*:', dest)):
             return 'deny', MSG['lake']  # scp: only a local destination (no host: before its first slash) is written here
+        if prog == 'rsync':
+            for target in rsync_targets(args):
+                token = target if isinstance(target, ExpandedOperand) else operand_value(target, target)
+                if PROTECTED.hit(token, ancestor=getattr(token, 'ancestor', False)):
+                    return 'deny', MSG['lake']
+        if prog == 'install':
+            values, flags, operands = gnu_options(args, 'gmoSt', INSTALL_VALUES, INSTALL_FLAGS)
+            if flags & {'-d', '--directory'} and any(PROTECTED.hit(x) for x in operands):
+                return 'deny', MSG['lake']  # install -d creates every operand as a folder
         short, longs, _ = flag_parts(args, value_opts={'-t', '--target-directory', '-S', '--suffix'}, value_letters='tS')
         if prog == 'cp' and ('l' in short or '--link' in longs) and any(PROTECTED.hit(x) for x in p if x != dest):
             return 'deny', MSG['hardlink_source']
@@ -3378,16 +3392,26 @@ def analyze_command(toks, depth, raw=None, mutations=None):
             if prog in ('tee', 'truncate', 'chmod', 'chown', 'touch', 'shred') else 0
         return ('deny', MSG['hardlink'] % links) if links else None
     if prog in ('ln', 'link'):
-        short, longs, p = flag_parts(args, value_opts={'-t', '--target-directory', '-S', '--suffix'}, value_letters='tS')
-        dest = next((args[k + 1] for k, a in enumerate(args[:-1]) if a == '-t'), p[-1] if len(p) >= 2 else None)
+        if prog == 'ln':
+            values, flags, operands = gnu_options(args, 'St', ('--target-directory', '--suffix'), LN_FLAGS)
+        else:
+            values, flags, operands = {}, set(), [a for a in args if a != '--']
+        folder = option_values(values, '-t', '--target-directory')
+        if folder:  # -t DIR, -st DIR, --target-directory[=]DIR or a prefix of it: every operand is a source
+            dest, sources = folder[-1], operands
+        elif len(operands) >= 2:
+            dest, sources = operands[-1], operands[:-1]
+        elif operands:  # ln TARGET: the link is made in the current folder, under the target's own name
+            dest, sources = under('.', os.path.basename(operands[0].rstrip('/')) or operands[0]), operands
+        else:
+            dest, sources = None, []
         if dest and PROTECTED.hit(dest):
             return 'deny', MSG['lake']
-        symbolic = prog == 'ln' and ('s' in short or '--symbolic' in longs)
-        if not symbolic and any(PROTECTED.hit(x) for x in p if x is not dest):
+        symbolic = prog == 'ln' and flags & {'-s', '--symbolic'}
+        if not symbolic and any(PROTECTED.hit(x) for x in sources):
             return 'deny', MSG['hardlink_source']  # a hard link is the protected file itself, under a new name
         return None
-    if prog in ('sed', 'perl') and any(a.startswith('-i') or (prog == 'perl' and a.startswith('-p') and 'i' in a)
-                                       for a in args):
+    if prog in SED_NAMES + ('perl',) and in_place(prog, args):
         if any(PROTECTED.hit(f) for f in inplace_files(prog, args)):
             return 'deny', MSG['lake']
     if prog in ('sqlite3', 'duckdb'):
@@ -3780,6 +3804,192 @@ def _short_values(args, letters, wanted, flags=''):
     return found, seen, plain
 
 
+def gnu_options(args, short_values='', long_values=(), long_flags=(), prefixes=True):
+    """(values, flags, operands) of a getopt_long command line: values maps '-x' or '--name' to the values given (the
+    rest of a short option's word or the next word; =value or the next word for a long one), flags holds every other
+    short letter and long name seen. A short option may sit in a cluster (-st DIR); a long one may be any unambiguous
+    prefix of the names listed when prefixes is true (rsync takes only full names). Options may follow operands, as GNU
+    getopt permutes them; `--` ends them."""
+    values, flags, operands, k, end = {}, set(), [], 0, False
+    names = tuple(long_values) + tuple(long_flags)
+    while k < len(args):
+        a = args[k]
+        if end or a == '-' or not a.startswith('-'):
+            operands.append(a)
+        elif a == '--':
+            end = True
+        elif a.startswith('--'):
+            name, eq, value = a.partition('=')
+            hits = [n for n in names if n == name] or ([n for n in names if n.startswith(name)] if prefixes else [])
+            full = hits[0] if len(hits) == 1 else name
+            if full in long_values:
+                if not eq:
+                    value = args[k + 1] if k + 1 < len(args) else ''
+                    k += 1
+                values.setdefault(full, []).append(value)
+            else:
+                flags.add(full)
+        else:
+            for n, ch in enumerate(a[1:], 1):
+                if ch in short_values:
+                    value = a[n + 1:]
+                    if not value:
+                        value = args[k + 1] if k + 1 < len(args) else ''
+                        k += 1
+                    values.setdefault('-' + ch, []).append(value)
+                    break
+                flags.add('-' + ch)
+        k += 1
+    return values, flags, operands
+
+
+def option_values(values, *names):
+    """Every value values (from gnu_options) holds for any of names, in order of the names."""
+    return [v for name in names for v in values.get(name, [])]
+
+
+def under(folder, path):
+    """path as an operand inside folder (unchanged when absolute): where a program puts an option's relative path."""
+    if not folder or os.path.isabs(os.path.expanduser(path)):
+        return path
+    return join_tok(folder if isinstance(folder, ExpandedOperand) else operand_value(folder, folder), path)
+
+
+def ancestor_target(token):
+    """token as a write target whose protected descendants it also removes (rsync --delete, --remove-source-files, tar
+    --remove-files): checked like rm -r, so a parent of a protected path entry counts."""
+    token = operand_value(str(token), token)  # a copy: the operand itself stays an ordinary target elsewhere
+    token.ancestor = True
+    return token
+
+
+RSYNC_VALUES = ('--backup-dir', '--suffix', '--info', '--debug', '--stderr', '--confine-root', '--chmod',
+                '--checksum-choice', '--block-size', '--rsh', '--rsync-path', '--max-delete', '--max-size', '--min-size',
+                '--max-alloc', '--partial-dir', '--usermap', '--groupmap', '--chown', '--timeout', '--contimeout',
+                '--modify-window', '--temp-dir', '--compare-dest', '--copy-dest', '--link-dest', '--compress-choice',
+                '--compress-level', '--compress-threads', '--skip-compress', '--filter', '--exclude', '--exclude-from',
+                '--include', '--include-from', '--files-from', '--copy-as', '--address', '--port', '--sockopts',
+                '--outbuf', '--remote-option', '--out-format', '--log-file', '--log-file-format', '--password-file',
+                '--early-input', '--bwlimit', '--stop-after', '--stop-at', '--write-batch', '--only-write-batch',
+                '--read-batch', '--protocol', '--iconv', '--checksum-seed', '--cc', '--zc', '--zl', '--zt')
+RSYNC_DELETES = {'--delete', '--del', '--delete-before', '--delete-during', '--delete-delay', '--delete-after',
+                 '--delete-excluded', '--delete-missing-args'}
+
+
+def rsync_targets(args):
+    """What rsync writes or removes: its destination, which a --delete option prunes (like rm -r: a parent of a
+    protected folder counts), the sources --remove-source-files deletes, --backup-dir, --partial-dir and --temp-dir
+    (inside the destination when relative), and --log-file and the batch files."""
+    values, flags, operands = gnu_options(args, 'BeT@fM', RSYNC_VALUES, prefixes=False)
+    dest = operands[-1] if len(operands) >= 2 else None
+    sources = operands[:-1] if dest is not None else operands
+    targets = []
+    if dest is not None:
+        targets.append(ancestor_target(dest) if flags & RSYNC_DELETES else dest)
+        folder = dest if dest.endswith('/') or os.path.isdir(resolve(dest)) else os.path.dirname(dest)
+        for value in option_values(values, '--backup-dir', '--partial-dir', '--temp-dir', '-T'):
+            targets += [value, under(folder, value)]
+    if flags & {'--remove-source-files', '--remove-sent-files'}:
+        targets += [ancestor_target(s) for s in sources]
+    targets += option_values(values, '--log-file', '--write-batch', '--only-write-batch')
+    return [t for t in targets if t]
+
+
+INSTALL_VALUES = ('--group', '--mode', '--owner', '--suffix', '--target-directory', '--strip-program')
+INSTALL_FLAGS = ('--backup', '--compare', '--directory', '--preserve-timestamps', '--strip', '--no-target-directory',
+                 '--verbose', '--preserve-context', '--context', '--debug', '--help', '--version')
+LN_FLAGS = ('--backup', '--directory', '--force', '--interactive', '--logical', '--no-dereference', '--physical',
+            '--relative', '--symbolic', '--no-target-directory', '--verbose', '--help', '--version')
+SED_NAMES = ('sed', 'gsed')  # GNU sed under its own name and as Homebrew's gsed
+
+
+def in_place(prog, args):
+    """True when sed or perl edits its files in place, in every spelling: sed -i[SUFFIX], a short-flag cluster that
+    reaches i (-Ei, -ni, -si), --in-place[=SUFFIX] or any prefix of it; perl -i[EXT] alone or inside a cluster of
+    switches (-pi, -0pi, -ni, -l0pi), before the program's own arguments."""
+    if prog in SED_NAMES:
+        return sed_arguments(args)[2]
+    k = 0
+    while k < len(args):
+        a = args[k]
+        if a == '--' or a == '-' or not a.startswith('-'):
+            return False  # the program (or, after -e, its first input): perl's switches end here
+        n = 1
+        while n < len(a):
+            ch = a[n]
+            n += 1
+            if ch == 'i':
+                return True
+            if ch in 'eE':
+                k += n == len(a)  # the program text is the next word
+                break
+            if ch in 'IMmFxdDCV':
+                break  # the rest of the word is this switch's value
+            if ch == '0' and a[n:n + 1] in ('x', 'X'):
+                n += 1
+                while n < len(a) and a[n] in '0123456789abcdefABCDEF':
+                    n += 1
+            elif ch in '0l':
+                while n < len(a) and a[n] in '01234567':
+                    n += 1
+        k += 1
+    return False
+
+
+TAR_MEMBER_LIMIT = 20000  # members of one archive the guard lists; a bigger one counts as unreadable
+TAR_SIZE_LIMIT = 256 * 2 ** 20  # bytes of an archive file the guard opens to list it
+
+
+def tar_members(path):
+    """[(name, link target or None, kind)] of the tar archive at path (plain, gzip, bzip2 or xz), read without
+    extracting; None when it cannot be listed (not there, not a regular file, too big, another format)."""
+    import tarfile
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) > TAR_SIZE_LIMIT:
+            return None
+        members = []
+        with tarfile.open(path, 'r:*') as archive:
+            while True:
+                analysis_remaining()
+                info = archive.next()
+                if info is None:
+                    return members
+                members.append((info.name, info.linkname if info.issym() or info.islnk() else None,
+                                'sym' if info.issym() else 'hard' if info.islnk() else ''))
+                if len(members) > TAR_MEMBER_LIMIT:
+                    return None
+    except (tarfile.TarError, OSError, EOFError, ValueError, UnicodeError):
+        return None
+
+
+def tar_member_path(name, strip):
+    """name as GNU tar writes it on extraction: None for a name with a '..' folder (tar skips it), leading slashes
+    dropped (tar strips them without -P), then strip leading folders (--strip-components); None when fewer."""
+    if '..' in name.split('/'):
+        return None
+    name = name.lstrip('/')
+    return strip_components(name, strip) if strip else (name or None)
+
+
+def env_words(name):
+    """The option words an environment variable adds (TAR_OPTIONS): from the command's own prefix, a variable set
+    earlier in the script, else the hook's own environment. [] when unset; None when its value cannot be known."""
+    if name in STATE['penv']:
+        value = STATE['penv'][name]
+    elif name in STATE['vars']:
+        value = STATE['vars'][name]
+    elif name in STATE['unknown'] or '*' in STATE['restricted']:
+        return None
+    else:
+        value = os.environ.get(name, '')
+    if re.search(r'[$`]', str(value)):
+        return None
+    try:
+        return shlex.split(str(value))
+    except ValueError:
+        return None
+
+
 def download_targets(prog, args):
     """(files and folders a download writes, an opaque reason or None) for curl and wget."""
     targets, opaque = [], None
@@ -3836,62 +4046,136 @@ def download_targets(prog, args):
     return [t for t in targets if t and t != '-'], opaque
 
 
-def archive_targets(prog, args):
+TAR_NAMES = ('--directory', '--file', '--listed-incremental', '--extract', '--get', '--create', '--append', '--update',
+             '--catenate', '--concatenate', '--delete', '--to-stdout', '--to-command', '--absolute-names',
+             '--remove-files', '--one-top-level', '--strip-components', '--transform', '--xform',
+             '--keep-directory-symlink')
+TAR_TAKES = ('--directory', '--file', '--listed-incremental', '--to-command', '--strip-components', '--transform',
+             '--xform')  # a value, with = or as the next word (--one-top-level takes one only after =)
+TAR_SUFFIX = re.compile(r'(\.tar)?(\.(gz|tgz|taz|z|bz2|tbz2?|tz2|xz|txz|lz|lzma|tlz|lzo|zst|tzst))?$', re.I)
+
+
+def tar_targets(prog, args, redirs=()):
+    """(what tar writes or removes, an opaque reason or None). Written: the archive it creates or changes, -g's file,
+    and on extraction the folder it extracts into (each -C from the one before, then --one-top-level) and, from the
+    archive's own member list, every member path, link target included, after --strip-components; removed: the files
+    --remove-files adds (like rm -r). TAR_OPTIONS adds its words first. Opaque: an archive it cannot list (a pipe or
+    stdin, not there yet, another format) while a bare name is protected (with path entries only, the folder it
+    extracts into counts like rm -r's target instead), --transform or bsdtar -s renaming members, -P, --to-command."""
+    extra = env_words('TAR_OPTIONS')
+    if extra is None:
+        return [], 'TAR_OPTIONS set to a value the guard cannot read'
+    words, modes, dirs, archives, outputs, operands = list(args), set(), [], [], [], []
+    top, strip, renamed = None, 0, False
+    if words and not words[0].startswith('-'):  # the old form: tar xzf a.tar -C dir
+        key, words = words[0], words[1:]
+        for ch in key:
+            modes.add(ch)
+            if ch in TAR_LETTERS:
+                value, words = (words[0], words[1:]) if words else ('', words)
+                (dirs if ch == 'C' else archives if ch == 'f' else outputs if ch == 'g' else []).append((value, None))
+    words = extra + words
+    chain, k = None, 0
+    while k < len(words):
+        a = words[k]
+        opt = _long(a, set(TAR_NAMES)) if a.startswith('--') else None
+        if opt:
+            name, value = opt
+            full = next(n for n in TAR_NAMES if n.startswith(name))
+            if full in TAR_TAKES and value is None and k + 1 < len(words):
+                value, k = words[k + 1], k + 1
+            if full == '--to-command':
+                return [], 'tar --to-command runs a program'
+            if full in ('--transform', '--xform'):
+                renamed = True
+            elif full == '--strip-components':
+                if not re.fullmatch(r'\d{1,4}', str(value or '')):
+                    return [], 'tar --strip-components with a value the guard cannot read'
+                strip = int(value)
+            elif full == '--one-top-level':
+                top = value if value else ''
+            elif full in ('--remove-files', '--keep-directory-symlink'):
+                modes.add(full)
+            elif full == '--directory':
+                dirs.append((value or '', k))
+                chain = value if chain is None or os.path.isabs(os.path.expanduser(value or '')) else join_tok(chain, value)
+            elif full in ('--file', '--listed-incremental'):
+                (archives if full == '--file' else outputs).append((value or '', k))
+            else:
+                modes.add({'--extract': 'x', '--get': 'x', '--create': 'c', '--append': 'r', '--update': 'u',
+                           '--catenate': 'A', '--concatenate': 'A', '--delete': '--delete', '--to-stdout': 'O',
+                           '--absolute-names': 'P'}[full])
+        elif a.startswith('-') and not a.startswith('--') and len(a) > 1:
+            for n, ch in enumerate(a[1:], 1):
+                modes.add(ch)
+                if ch == 's':
+                    renamed = renamed or prog == 'bsdtar' or sys.platform == 'darwin'  # bsdtar -s renames members
+                if ch in TAR_LETTERS:
+                    value = a[n + 1:]
+                    if not value and k + 1 < len(words):
+                        value, k = words[k + 1], k + 1
+                    if ch == 'C':
+                        dirs.append((value, k))
+                        chain = value if chain is None or os.path.isabs(os.path.expanduser(value)) else join_tok(chain, value)
+                    elif ch in 'fg':
+                        (archives if ch == 'f' else outputs).append((value, k))
+                    break
+        elif not a.startswith('-') or a == '-':
+            operands.append(under(chain, a) if chain is not None else a)  # create mode reads it from the -C before it
+        k += 1
+    targets = [value for value, _ in outputs]
+    if modes & {'c', 'r', 'u', 'A', '--delete'}:
+        targets += [value for value, _ in archives]
+        if '--remove-files' in modes:
+            targets += [ancestor_target(t) for t in operands if t]
+    if 'x' not in modes or 'O' in modes:
+        return targets, None
+    if 'P' in modes:
+        return targets, 'tar -P extracts absolute paths'
+    if renamed:
+        return targets, 'tar --transform or -s renames the members as it extracts them'
+    folder, chain = '.', None
+    for d, _ in dirs:  # each -C is taken from the folder the one before it entered
+        chain = d if chain is None or os.path.isabs(os.path.expanduser(d)) else join_tok(chain, d)
+        targets += [d, chain]
+        folder = chain
+    if not dirs:
+        targets.append('.')
+    archive = archives[-1][0] if archives else '-'
+    if top is not None:  # --one-top-level: a folder named after the archive, or the one given
+        top = top or TAR_SUFFIX.sub('', os.path.basename(str(archive))) or 'archive'
+        folder = under(folder, top)
+        targets.append(folder)
+    if archive == '-':
+        archive = next((target for op, target in redirs if op == '<'), None)
+    path = None
+    if archive and not unresolved_path(expand(archive), archive) and not re.search(r'[$`]', str(archive)):
+        full = os.path.expanduser(str(archive))
+        if os.path.isabs(full) or STATE['cwd'] is not None:
+            path = full if os.path.isabs(full) else os.path.join(STATE['cwd'], full)
+    members = tar_members(path) if path else None
+    if members is None and (PROTECTED.names or '--keep-directory-symlink' in modes):
+        return targets, ('tar_members', archive if archive and archive != '-' else 'stdin')
+    if members is None:  # only path entries: a member lands below folder (tar refuses .. and strips a leading /)
+        return targets + [ancestor_target(folder)], None
+    for name, link, kind in members:
+        where = tar_member_path(name, strip)
+        if where is None:
+            continue
+        targets.append(under(folder, where))
+        if kind == 'sym':  # a later member, or a later write, goes through the link to where it points
+            targets.append(under(folder, os.path.join(os.path.dirname(where), link)))
+        elif kind == 'hard':
+            linked = tar_member_path(link, strip)
+            if linked:
+                targets.append(under(folder, linked))
+    return targets, None
+
+
+def archive_targets(prog, args, redirs=()):
     """(folders and files an archiver, compressor or extractor writes, an opaque reason or None)."""
     if prog in ('tar', 'gtar', 'bsdtar'):
-        words, modes, dirs, archives, outputs, stdout, absolute = list(args), set(), [], [], [], False, False
-        if words and not words[0].startswith('-'):  # the old form: tar xzf a.tar -C dir
-            key, words = words[0], words[1:]
-            for ch in key:
-                modes.add(ch)
-                if ch in TAR_LETTERS:
-                    value, words = (words[0], words[1:]) if words else ('', words)
-                    (dirs if ch == 'C' else archives if ch == 'f' else outputs if ch == 'g' else []).append(value)
-        k = 0
-        while k < len(words):
-            a = words[k]
-            opt = _long(a, {'--directory', '--file', '--listed-incremental', '--extract', '--get', '--create',
-                            '--append', '--update', '--catenate', '--concatenate', '--delete', '--to-stdout',
-                            '--to-command', '--absolute-names'})
-            if opt:
-                name, value = opt
-                full = next(n for n in ('--directory', '--file', '--listed-incremental', '--extract', '--get',
-                                        '--create', '--append', '--update', '--catenate', '--concatenate', '--delete',
-                                        '--to-stdout', '--to-command', '--absolute-names') if n.startswith(name))
-                if full in ('--directory', '--file', '--listed-incremental', '--to-command'):
-                    if value is None and k + 1 < len(words):
-                        value, k = words[k + 1], k + 1
-                    if full == '--to-command':
-                        return [], 'tar --to-command runs a program'
-                    (dirs if full == '--directory' else archives if full == '--file' else outputs).append(value or '')
-                else:
-                    modes.add({'--extract': 'x', '--get': 'x', '--create': 'c', '--append': 'r', '--update': 'u',
-                               '--catenate': 'A', '--concatenate': 'A', '--delete': '--delete', '--to-stdout': 'O',
-                               '--absolute-names': 'P'}[full])
-            elif a.startswith('-') and not a.startswith('--') and len(a) > 1:
-                for n, ch in enumerate(a[1:], 1):
-                    modes.add(ch)
-                    if ch in TAR_LETTERS:
-                        value = a[n + 1:]
-                        if not value and k + 1 < len(words):
-                            value, k = words[k + 1], k + 1
-                        (dirs if ch == 'C' else archives if ch == 'f' else outputs if ch == 'g' else []).append(value)
-                        break
-            k += 1
-        stdout, absolute = 'O' in modes, 'P' in modes
-        targets = list(outputs)
-        if modes & {'c', 'r', 'u', 'A', '--delete'}:
-            targets += archives
-        if 'x' in modes and not stdout:
-            if absolute:
-                return targets, 'tar -P extracts absolute paths'
-            chain = None
-            for d in dirs:  # each -C is taken from the folder the one before it entered
-                chain = d if chain is None or os.path.isabs(os.path.expanduser(d)) else join_tok(chain, d)
-                targets += [d, chain]
-            if not dirs:
-                targets.append('.')
-        return targets, None
+        return tar_targets(prog, args, redirs)
     if prog == 'unzip':
         found, seen, plain = _short_values(args, 'dx', 'd', flags='lptcvzZ:')
         if seen - {':'}:
@@ -3960,11 +4244,14 @@ def writer_decision(prog, args):
     elif prog in ('curl', 'wget'):
         targets, opaque = download_targets(prog, plain)
     else:
-        targets, opaque = archive_targets(prog, plain)
+        targets, opaque = archive_targets(prog, plain, redirs)
     for t in targets:
-        decision = PROTECTED.write_deny(t if isinstance(t, ExpandedOperand) else operand_value(t, t)) if t else None
+        token = t if isinstance(t, ExpandedOperand) else operand_value(t, t)
+        decision = PROTECTED.write_deny(token, ancestor=getattr(token, 'ancestor', False)) if t else None
         if decision:
             return decision
+    if isinstance(opaque, tuple):  # tar members it cannot list
+        return 'deny', MSG['tar_unlisted'] % opaque[1]
     if opaque:
         return 'deny', MSG['writer_unknown'] % opaque
     return None
@@ -4944,6 +5231,8 @@ def sed_arguments(args):
             literal = True
         elif not literal and a.startswith('--'):
             flag, eq, value = a.partition('=')
+            flag = next((n for n in ('--expression', '--file', '--in-place') if flag == n or (
+                len(flag) >= (3 if n != '--file' else 4) and n.startswith(flag))), flag)  # GNU sed takes any prefix
             if flag in ('--expression', '--file'):
                 index = k if eq else k + 1
                 value = value if eq else (args[index] if index < len(args) else '')

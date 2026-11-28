@@ -4,9 +4,11 @@ compressors, scp's local destination and download-to-file options (curl -o/-O/--
 folder for a plain wget). A target in a protected folder is denied like a redirect's; a writer whose target the guard
 cannot name is denied while protected folders are configured. Nothing here downloads, extracts or applies anything:
 every command only goes through guard.py."""
+import io
 import os
 import shutil
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -83,6 +85,10 @@ class ShellWriters(unittest.TestCase):
                            ('rel.diff', '--- p.txt\n+++ p.txt\n@@ -1 +1 @@\n-one\n+uno\n')):
             with open(os.path.join(self.work, 'plain', name), 'w') as fh:
                 fh.write(text)
+        with tarfile.open(os.path.join(self.work, 'plain', 'a.tar'), 'w') as tar:  # tar -x reads the member list
+            info = tarfile.TarInfo('n.txt')
+            info.size = 3
+            tar.addfile(info, io.BytesIO(b'hi\n'))
         self.protected = make_local({'protected_dirs': ['lake-data']})
         self.open = make_local({'protected_dirs': []})
         for local in (self.protected, self.open):
