@@ -197,5 +197,34 @@ class PerlSwitchValues(unittest.TestCase):
                 self.assertEqual(self.decide(command), (None, ''))
 
 
+class SedOperandOrder(unittest.TestCase):
+    """GNU sed reads its options wherever they stand: with -e, --expression, -f or --file anywhere on the line, an
+    operand before them is an input file, not the script (review AGENT-CORE-KIT-FIX-REVIEW-4, third MEDIUM). Measured
+    on sed 4.9 in a scratch copy: each INTO row changed lake-data/p.txt, each ELSEWHERE row left it alone."""
+    setUp, decide = ShellWriterForms.setUp, ShellWriterForms.decide
+    INTO = ["sed -i lake-data/p.txt -e 's/one/two/'", "sed lake-data/p.txt -i -e 's/one/two/'",
+            "sed lake-data/p.txt -e 's/one/two/' -i", "sed lake-data/p.txt --expression='s/one/two/' --in-place",
+            'sed -i lake-data/p.txt -f s.sed', 'sed -i lake-data/p.txt --file=s.sed', 'sed -i lake-data/p.txt --fi s.sed',
+            "sed plain/f.txt lake-data/p.txt -i -e 's/one/two/'"]
+    ELSEWHERE = ["sed -i plain/f.txt -e 's/one/two/'", "sed lake-data/p.txt -e 's/one/two/'",
+                 "sed -i 's/one/two/' -e 's/x/y/' plain/f.txt"]
+
+    def test_an_input_file_before_the_script_option_is_an_input_file(self):
+        for command in self.INTO:
+            with self.subTest(command=command):
+                decision, why = self.decide(command)
+                self.assertEqual(decision, 'deny')
+                self.assertIn('protected folder', why)
+        for command in self.ELSEWHERE:
+            with self.subTest(command=command):
+                self.assertEqual(self.decide(command), (None, ''))
+
+    def test_an_env_file_before_the_script_option_is_read(self):
+        # the same reading decides what sed prints: the file is read, not taken for the script
+        decision, why = self.decide('sed .env -e p')
+        self.assertEqual(decision, 'deny')
+        self.assertIn('env file', why)
+
+
 if __name__ == '__main__':
     unittest.main()

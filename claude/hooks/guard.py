@@ -5561,7 +5561,10 @@ def recoverable_files(targets):
 
 
 def sed_arguments(args):
-    """Separate scripts, script-file operands and input files without interpreting script text as options."""
+    """Separate scripts, script-file operands and input files without interpreting script text as options. GNU sed
+    reads its options wherever they stand (getopt permutes them, measured on sed 4.9): the first operand is the script
+    only when no -e, --expression, -f or --file is given anywhere on the line, otherwise every operand is an input
+    file, an operand before -e included."""
     scripts, script_files, files, inplace, literal, k = [], [], [], False, False, 0
     while k < len(args):
         a = args[k]
@@ -5598,11 +5601,11 @@ def sed_arguments(args):
                     if n == len(a) - 1 and k + 1 < len(args) and args[k + 1] == '':
                         k += 1  # BSD sed's empty backup suffix
                     break  # the rest is the backup suffix, never more flags
-        elif not scripts and not script_files:
-            scripts.append(a)
         else:
             files.append(k)
         k += 1
+    if not scripts and not script_files and files:
+        scripts.append(args[files.pop(0)])
     return scripts, script_files, inplace, files
 
 
