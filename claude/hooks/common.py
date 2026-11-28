@@ -206,6 +206,37 @@ def config_type_errors(mine):
     return errors
 
 
+class _Pairs(dict):
+    """A JSON object of local/config.json that remembers the keys it was given more than once."""
+    repeated = ()
+
+
+def _pairs(items):
+    obj = _Pairs(items)
+    keys = [key for key, _ in items if not key.startswith('_')]  # _ keys are comments: give them as often as you like
+    if len(keys) != len(set(keys)):
+        obj.repeated = tuple(dict.fromkeys(key for key in keys if keys.count(key) > 1))
+    return obj
+
+
+def repeated_key(value, path=''):
+    """The first key path a parsed config gives more than once (pr_gate.enabled), outer objects first; else None.
+    JSON lets the last value win silently, so which one the user meant is unknown: a config error like a wrong type."""
+    if isinstance(value, _Pairs):
+        if value.repeated:
+            return path + value.repeated[0]
+        for key, item in value.items():
+            found = repeated_key(item, path + key + '.')
+            if found:
+                return found
+    elif isinstance(value, list):
+        for item in value:
+            found = repeated_key(item, path)
+            if found:
+                return found
+    return None
+
+
 def config(reload=False):
     """DEFAULTS merged with LOCAL/config.json (one level deep for dict values). A list-valued key given as one string
     becomes a one-item list (protected_dirs: "exports" is ["exports"]). A setting of the wrong shape (CONFIG_TYPES)
@@ -217,7 +248,7 @@ def config(reload=False):
     _CONFIG_ERROR = None
     try:
         with open(CONFIG_PATH, encoding='utf-8') as fh:
-            mine = json.load(fh)
+            mine = json.load(fh, object_pairs_hook=_pairs)
     except FileNotFoundError:
         mine = {}  # no config at all: the defaults
         if os.path.lexists(CONFIG_PATH):
@@ -234,6 +265,9 @@ def config(reload=False):
         more = ' (and %d more setting%s of the wrong shape)' % (len(wrong) - 1, 's' * (len(wrong) > 2)) \
             if len(wrong) > 1 else ''
         _CONFIG_ERROR = ('sets %s to %s%s' % (path, holds, more), 'Set %s to %s' % (path, need))
+    twice = repeated_key(mine)
+    if twice:  # JSON keeps the last value of a repeated key silently: the guards deny until one is left
+        _CONFIG_ERROR = ('gives the key %s twice' % twice, 'Keep one %s and delete the other' % twice)
     for key, value in (mine.items() if isinstance(mine, dict) else []):
         if key.startswith('_'):
             continue

@@ -219,14 +219,21 @@ def _strings(value, depth=0):
             yield from _strings(item, depth + 1)
 
 
-def apply_hunks(old, hunks):
+def apply_hunks(old, hunks, tick=_no_tick):
     """The file after the patch. A hunk whose context is not found adds its new lines at the end, which still
-    counts lines and finds added log entries correctly."""
+    counts lines and finds added log entries correctly. The context search ticks the clock at every position, so many
+    unmatched hunks in a big file stop at the deadline (PatchTooBig) instead of running past Codex's hook timeout."""
     lines, pos = old.split('\n'), 0
     for hunk in hunks:
+        tick()
         before = [t for k, t in hunk if k in ' -']
         after = [t for k, t in hunk if k in ' +']
-        at = next((i for i in range(pos, len(lines) - len(before) + 1) if lines[i:i + len(before)] == before), None)
+        at = None
+        for i in range(pos, len(lines) - len(before) + 1) if before else ():
+            tick()
+            if lines[i:i + len(before)] == before:
+                at = i
+                break
         if at is None or not before:
             lines += [t for k, t in hunk if k == '+']
             continue
@@ -307,7 +314,7 @@ def _pre_patch(data, budget, since, tick):
             new = '\n'.join(t for k, t in (hunks[0] if hunks else []) if k == '+') + '\n'
         else:
             try:
-                new = apply_hunks(common.read(os.path.join(cwd, os.path.expanduser(source or path))), hunks)
+                new = apply_hunks(common.read(os.path.join(cwd, os.path.expanduser(source or path))), hunks, tick)
             except OSError:
                 new = '\n'.join(t for h in hunks for k, t in h if k == '+')
         out = budget.check({'tool_name': 'Write', 'tool_input': {'file_path': full, 'content': new}, 'cwd': cwd})

@@ -4997,6 +4997,56 @@ _YAML_PROPS = re.compile(r'^(?:(!\S*)|&(\S+))(?:[ \t]+|$)')
 _BLOCK_SCALAR = re.compile(r'^([|>])([1-9]?[+-]?|[+-]?[1-9]?)[ \t]*(?:#.*)?$')
 
 
+YAML_ESCAPES = {'0': '\0', 'a': '\a', 'b': '\b', 't': '\t', '\t': '\t', 'n': '\n', 'v': '\v', 'f': '\f', 'r': '\r',
+                'e': '\x1b', ' ': ' ', '"': '"', '/': '/', '\\': '\\', 'N': '\x85', '_': '\xa0', 'L': '\u2028',
+                'P': '\u2029'}
+
+
+def yaml_double(text):
+    """(value, rest) of the YAML double-quoted scalar text starts with (its opening quote included), as YAML reads
+    it: escapes decoded (\\x62, \\u0066, \\U00000066, \\t, ...), an escaped line break joined without a space, other line
+    breaks folded (one space, or a newline per blank line); None when it does not close or holds an escape YAML
+    refuses."""
+    out, i = [], 1
+    while i < len(text):
+        ch = text[i]
+        if ch == '"':
+            return ''.join(out), text[i + 1:]
+        if ch == '\\':
+            e = text[i + 1:i + 2]
+            if e == '\n':
+                i += 2
+                while i < len(text) and text[i] in ' \t':
+                    i += 1
+                continue
+            if e in ('x', 'u', 'U'):
+                size = {'x': 2, 'u': 4, 'U': 8}[e]
+                digits = text[i + 2:i + 2 + size]
+                if not re.fullmatch(r'[0-9a-fA-F]{%d}' % size, digits) or int(digits, 16) > 0x10ffff:
+                    return None
+                out.append(chr(int(digits, 16)))
+                i += 2 + size
+                continue
+            if e and e in YAML_ESCAPES:
+                out.append(YAML_ESCAPES[e])
+                i += 2
+                continue
+            return None
+        if ch == '\n':
+            while out and out[-1] in (' ', '\t'):
+                out.pop()
+            j, breaks = i + 1, 0
+            while j < len(text) and text[j] in ' \t\n':
+                breaks += text[j] == '\n'
+                j += 1
+            out.append('\n' * breaks or ' ')
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return None
+
+
 def _yaml_value(value, more, anchors):
     """A YAML scalar as YAML reads it from the text after `key:` and the indented or blank lines below it: quotes,
     a trailing # comment, a tag, an anchor or alias, | and > block scalars, plain and quoted values over several lines.
@@ -5016,9 +5066,12 @@ def _yaml_value(value, more, anchors):
         while body and not body[-1]:
             body.pop()
         out = (' '.join(x for x in body if x) if v[0] == '>' else '\n'.join(body)).strip()
-    elif v[:1] in ('"', "'"):
+    elif v[:1] == '"':
+        got = yaml_double('\n'.join([v] + lines))
+        out = got[0] if got else UNREADABLE_MODEL
+    elif v[:1] == "'":
         text = ' '.join([v] + [x for x in lines if x])
-        closing = re.match(r'^"((?:[^"\\]|\\.)*)"' if v[0] == '"' else r"^'((?:[^']|'')*)'", text)
+        closing = re.match(r"^'((?:[^']|'')*)'", text)
         out = closing.group(1).replace("''", "'") if closing else UNREADABLE_MODEL
     else:
         out = ' '.join(x for x in [re.split(r'[ \t]#', v, maxsplit=1)[0].strip()] + lines
@@ -5068,7 +5121,11 @@ def agent_frontmatter(path):
             unreadable = True  # a line that is not `key: value` at the top of the block
             continue
         if m.group(1) is not None:
-            key = m.group(1)
+            decoded = yaml_double('"%s"' % m.group(1))
+            if decoded is None:
+                unreadable = True  # an escape YAML refuses: the key is unknown
+                continue
+            key = decoded[0]
         elif m.group(2) is not None:
             key = m.group(2).replace("''", "'")
         else:
