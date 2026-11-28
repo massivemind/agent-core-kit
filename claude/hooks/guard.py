@@ -3427,7 +3427,7 @@ WGET_FILES = {'--output-document', '--output-file', '--append-output', '--direct
 WGET_LETTERS = 'aABDeiIloOPQRtTUwX'
 TAR_LETTERS = 'bCfFgHIKLNTVX'
 PATCH_LETTERS = 'BdDFgioprVYz'
-DIFF_PATH = re.compile(r'^(?:\+\+\+|---|\*\*\*|Index:|rename (?:from|to)|copy (?:from|to)|diff --git|Binary files)[ \t]+(.*)$')
+DIFF_PATH = re.compile(r'^(\+\+\+|---|\*\*\*|Index:|rename (?:from|to)|copy (?:from|to)|diff --git|Binary files)[ \t]+(.*)$')
 
 
 def _long(arg, names, shortest=4):
@@ -3477,24 +3477,104 @@ def stdin_texts(redirs):
     return texts
 
 
-def diff_paths(text):
-    """Every path a unified, context or git diff names in its file headers, each also with leading folders stripped
-    (patch -p and git apply -p pick one of these)."""
+C_ESCAPES = {'a': 7, 'b': 8, 'f': 12, 'n': 10, 'r': 13, 't': 9, 'v': 11, '\\': 92, '"': 34}
+
+
+def c_unquote(text):
+    """(name, length) for a C-quoted name at the start of text, else None. git writes a name with a special or
+    non-ASCII character that way by default (core.quotePath: "b/Kundendaten-Z\\303\\274rich/p.txt", backslash escapes and
+    octal bytes of its UTF-8), and git apply and GNU patch decode it before they open the file."""
+    if not text.startswith('"'):
+        return None
+    out, i = bytearray(), 1
+    while i < len(text):
+        ch = text[i]
+        if ch == '"':
+            return out.decode('utf-8', 'replace'), i + 1
+        if ch == '\\':
+            octal = re.match(r'[0-7]{1,3}', text[i + 1:i + 4])
+            if octal:
+                out.append(int(octal.group(0), 8) & 0xFF)
+                i += 1 + len(octal.group(0))
+            elif text[i + 1:i + 2] in C_ESCAPES and text[i + 1:i + 2]:
+                out.append(C_ESCAPES[text[i + 1]])
+                i += 2
+            else:
+                return None  # an escape neither reader accepts: no name
+            continue
+        out += ch.encode('utf-8', 'replace')
+        i += 1
+    return None
+
+
+def header_names(rest):
+    """Every file name the text of one diff header can mean: each C-quoted name in it, decoded; the text up to a tab
+    (a name with spaces, before its timestamp); and each word."""
+    names, i = set(), 0
+    while True:
+        i = rest.find('"', i)
+        if i < 0:
+            break
+        quoted = c_unquote(rest[i:])
+        if quoted:
+            names.add(quoted[0])
+            i += quoted[1]
+        else:
+            i += 1
+    names.add(rest.split('\t')[0].strip())
+    names.update(word.strip('"\'') for word in rest.split())
+    return {name for name in names if name and name != '/dev/null'}
+
+
+def strip_components(name, count):
+    """name less its first count folders, as -p<count> strips it (repeated slashes count once); None when it has
+    fewer, so the applier finds no file under that reading."""
+    for _ in range(count):
+        cut = name.find('/')
+        if cut < 0:
+            return None
+        name = name[cut + 1:].lstrip('/')
+    return name or None
+
+
+def diff_paths(text, strip='any'):
+    """The paths a unified, context or git diff names in its file headers, read as the applier reads them: a C-quoted
+    name decoded, then the leading folders -p removes. strip: a set of -p depths (git apply -p<n>, patch -p<n>; a
+    rename/copy from/to line carries no a/ or b/ prefix, so it loses one folder less, and patch -p0 reads it under a/
+    and b/); 'base' for patch without -p (the name as written and its base name); 'any' when the depth is not known
+    (every depth)."""
     out = set()
     for line in str(text).split('\n'):
         m = DIFF_PATH.match(line.rstrip('\r'))
         if not m:
             continue
-        rest = m.group(1)
-        words = [rest.split('\t')[0].strip()] + rest.split()
-        for word in words:
-            word = word.strip('"\'')
-            if not word or word == '/dev/null':
-                continue
-            parts = [p for p in word.split('/') if p]
-            out.add(word)
-            out.update('/'.join(parts[k:]) for k in range(len(parts)))
+        renamed = m.group(1).startswith(('rename', 'copy'))
+        for name in header_names(m.group(2)):
+            if strip == 'any':
+                parts = [p for p in name.split('/') if p]
+                out.add(name)
+                out.update('/'.join(parts[k:]) for k in range(len(parts)))
+            elif strip == 'base':
+                out.update({name, name.rstrip('/').rsplit('/', 1)[-1]})
+            else:
+                for depth in strip:
+                    if renamed:
+                        out.update(p for p in (strip_components(name, max(depth - 1, 0)),
+                                               'a/' + name if depth == 0 else None, 'b/' + name if depth == 0 else None)
+                                   if p)
+                    else:
+                        out.add(strip_components(name, depth))
+    out.discard(None)
     return out
+
+
+def strip_depth(values, default):
+    """The -p depths an applier uses: the last -p value given (a set of one), default when none is, 'any' when the
+    value is not a plain number the guard can read."""
+    if not values:
+        return default
+    value = str(values[-1]).strip()
+    return {int(value)} if re.fullmatch(r'\d{1,4}', value) else 'any'
 
 
 def _patch_text_paths(text):
@@ -3530,8 +3610,8 @@ def apply_patch_decision(args, redirs):
 
 
 PATCH_LONG = {'--directory': 'd', '--input': 'i', '--output': 'o', '--reject-file': 'r', '--dry-run': 'C',
-              '--check': 'C'}
-PATCH_LONG_VALUES = {'--strip', '--fuzz', '--prefix', '--basename-prefix', '--suffix', '--version-control',
+              '--check': 'C', '--strip': 'p'}
+PATCH_LONG_VALUES = {'--fuzz', '--prefix', '--basename-prefix', '--suffix', '--version-control',
                      '--define', '--quoting-style', '--reject-format', '--read-only', '--get', '--debug'}
 
 
@@ -3588,8 +3668,9 @@ def patch_decision(args, redirs):
             where = join_tok(STATE['cwd'], where) if STATE['cwd'] is not None else None
             if where is None:
                 return 'deny', MSG['lake']  # -d into a folder the guard cannot place
+    depth = strip_depth(values.get('p'), 'base')  # GNU patch without -p opens the base name
     for text in texts:
-        for path in diff_paths(text):
+        for path in diff_paths(text, depth):
             if PROTECTED.hit(literal_path(path, where)):
                 return 'deny', MSG['lake']
     return None
@@ -3611,16 +3692,26 @@ GIT_APPLY_LONG = ('--directory', '--build-fake-ancestor', '--include', '--exclud
 
 
 def git_apply_decision(rest, where, tree, redirs, known):
-    """git apply: every path its diffs name (each -p reading), under --directory, from the work tree's top and from the
-    folder it runs in. Nothing for --check, --stat, --numstat, --summary (without --apply) and --cached, which leave
-    the work tree alone. known: the folder it runs in is known."""
-    prefix, files, modes, outputs, end, k = '', [], set(), [], False, 0
+    """git apply: every path its diffs name as -p<n> reads them (default -p1, and -p0 for the traditional diffs whose -p
+    git guesses), under --directory, from the work tree's top and from the folder it runs in. Nothing for --check,
+    --stat, --numstat, --summary (without --apply) and --cached, which leave the work tree alone. known: the folder it
+    runs in is known."""
+    prefix, files, modes, outputs, depths, end, k = '', [], set(), [], [], False, 0
     while k < len(rest):
         a = rest[k]
         if end or a == '-' or not a.startswith('-'):
             files.append(a)
         elif a == '--':
             end = True
+        elif not a.startswith('--'):
+            for n, ch in enumerate(a[1:], 1):
+                if ch in 'pC':  # -p<n> and -C<n> take a number, attached or as the next word
+                    value = a[n + 1:]
+                    if not value and k + 1 < len(rest):
+                        value, k = rest[k + 1], k + 1
+                    if ch == 'p':
+                        depths.append(value)
+                    break
         elif a.startswith('--'):
             name, eq, value = a.partition('=')
             hit = [n for n in GIT_APPLY_LONG if n == name or (len(name) >= 5 and n.startswith(name))]
@@ -3653,8 +3744,9 @@ def git_apply_decision(rest, where, tree, redirs, known):
     if not known:
         return 'deny', MSG['lake']  # the folder it applies in is unknown
     bases = {b for b in (tree, _repo_root(where), where) if b}
+    depth = strip_depth(depths, {0, 1})
     for text in texts:
-        for path in diff_paths(text):
+        for path in diff_paths(text, depth):
             for base in bases:
                 if PROTECTED.hit(literal_path(os.path.join(prefix or '', path), base)):
                     return 'deny', MSG['lake']
