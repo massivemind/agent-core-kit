@@ -218,6 +218,51 @@ def _inside(path, folder):
     return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
 
 
+UNKNOWN_VALUE = 'it holds a variable or command substitution whose value the guard cannot tell'
+UNKNOWN_FOLDER = ('it is relative to a folder the guard cannot tell: an earlier cd in this command went to a place it '
+                  'cannot name')
+BIG_GLOB = 'it is a glob with more than 255 matches'
+
+
+class Unplaced:
+    """Protected.hit's answer for a target the guard cannot place: truthy, so every check that denies on a hit still
+    denies, and it carries the operand and the reason for the message (MSG['unplaced'])."""
+
+    def __init__(self, token, reason):
+        self.token, self.reason = token, reason
+
+    def __bool__(self):
+        return True
+
+
+def first_hit(results):
+    """The first True of some Protected.hit results (a target really in a protected folder), else the first Unplaced,
+    else False."""
+    unplaced = None
+    for got in results:
+        if got is True:
+            return True
+        unplaced = unplaced or (got or None)
+    return unplaced or False
+
+
+def shown(token):
+    """A target as the command spells it, a command substitution written back as $(...), for a message."""
+    source = getattr(token, 'source_operand', token)
+    marks = getattr(source, 'substitution_map', None) or {}
+    text = re.sub(r'\$\{(__agent_core_substitution_\d+)\}', lambda m: '$(' + marks.get(m.group(1), '...') + ')', str(source))
+    text = re.sub(r'^-*[A-Za-z][A-Za-z0-9_-]*=(?=.)', '', text) if '=' in text[:40] else text  # of=..., --output=...
+    return text if len(text) <= 120 else text[:117] + '...'
+
+
+def lake_deny(got):
+    """The deny for a truthy Protected.hit result: the protected-folder message for a target really in one, the
+    unplaced message, naming the target, for one the guard cannot place."""
+    if isinstance(got, Unplaced):
+        return 'deny', MSG['unplaced'] % (shown(got.token), got.reason)
+    return 'deny', MSG['lake']
+
+
 class Protected:
     """protected_dirs from config. A bare name (or a relative path with a slash) protects every folder that has it as a
     path component. An absolute or ~ path protects that path only: a target is resolved against the tracked cwd and ~
@@ -296,19 +341,23 @@ class Protected:
     def write_deny(self, token, ancestor=False):
         """The deny for a write to token: in a protected folder, or through a hard link a protected folder may share.
         ancestor: the write also removes what token holds (rm -r), so a folder that holds a protected path counts."""
-        if self.hit(token, ancestor):
-            return 'deny', MSG['lake']
+        got = self.hit(token, ancestor)
+        if got:
+            return lake_deny(got)
         links = self.linked(token)
         return ('deny', MSG['hardlink'] % links) if links else None
 
     def hit(self, token, ancestor=False):
-        """True when token is, or sits in, a protected folder. ancestor: a folder that holds one counts too (rm -r, mv)."""
-        if (self.paths or self.name_re) and getattr(token, 'path_uncertain', False):
-            return True
-        if self.name_re and self.name_re.search(token):
-            return True
+        """True when token is, or sits in, a protected folder. ancestor: a folder that holds one counts too (rm -r, mv).
+        An Unplaced (truthy too) when the guard cannot tell where token is: a variable or substitution it cannot
+        evaluate, a relative path while the working folder is unknown, a glob too big to expand."""
         if not self.paths and not self.name_re:
             return False
+        if self.name_re and self.name_re.search(token):
+            return True  # it names a protected folder, whatever a variable in it holds
+        if getattr(token, 'path_uncertain', False):
+            return Unplaced(token, UNKNOWN_VALUE)
+        unplaced = None
         for c in self._candidates(token):
             full = self._absolute(c, literal=isinstance(token, ExpandedOperand) and not token.path_uncertain)
             if full is None:
@@ -319,11 +368,15 @@ class Protected:
                     for base in bases:
                         candidate = ExpandedOperand(os.path.join(base, os.path.expanduser(c)))
                         candidate.path_uncertain = False
-                        if self.hit(candidate, ancestor):
+                        got = self.hit(candidate, ancestor)
+                        if got is True:
                             return True
+                        unplaced = unplaced or (got or None)
                     continue
-                if STATE['cwd'] is None or self._tail_hit(c):
-                    return True
+                if self._tail_hit(c) or (STATE['cwd'] is None and re.search(r'[$`]', c)):
+                    unplaced = unplaced or Unplaced(token, UNKNOWN_VALUE)
+                elif STATE['cwd'] is None:
+                    unplaced = unplaced or Unplaced(token, UNKNOWN_FOLDER)
                 continue
             if self.name_re and self.name_re.search(full):
                 return True
@@ -340,7 +393,7 @@ class Protected:
                                         os.path.join(resolved, *name[n:])) for n in range(1, len(name))):
                                     return True
                         if count >= 255:
-                            return True  # a larger expansion cannot be established safe during this hook
+                            return Unplaced(token, BIG_GLOB)  # a larger expansion cannot be checked in this hook
                 for q in self.paths:
                     qp = q.split(os.sep)
                     if (len(pat) >= len(qp) or ancestor) and all(
@@ -355,7 +408,7 @@ class Protected:
                 for q in self.paths:
                     if _inside(p, q) or (ancestor and _inside(q, p)):
                         return True
-        return False
+        return unplaced or False
 
 
     def backup(self, token):
@@ -443,6 +496,11 @@ MSG = {
     'hardlink_source': ('A hard link to a file in a protected folder (protected_dirs in config) is that file under a '
                         'new name, so a later write through the link changes the protected file. Copy it instead '
                         '(cp without -l, or a symlink if it only needs to be read).'),
+    'unplaced': ('The guard cannot tell where "%s" points (%s), so whether this command writes into a protected '
+                 'folder (protected_dirs in config) cannot be checked; it is denied. Write that target as a literal '
+                 'path: absolute, or relative after a cd to a literal folder. The guard does read $HOME, $TMPDIR, '
+                 '$PWD and $(pwd), cd "$(mktemp -d)", cd "$(git rev-parse --show-toplevel)", and a variable set from '
+                 '$(mktemp ...) or $(git rev-parse --show-toplevel) right before && (d=$(mktemp -d) && ... "$d/x").'),
     'writer_unknown': ('This command writes files the guard cannot name (%s), so whether it writes into a protected '
                        'folder (protected_dirs in config) cannot be checked; it is denied. Name the input and the '
                        'target folder on the command line (a patch file, -C/-d <folder>, -o <file>), outside the '
@@ -1774,11 +1832,16 @@ def stage_sweeps(specs, where, tree=None):
 
 
 def known_variable(name):
+    """A variable's value: set earlier in the script, else HOME and TMPDIR from the hook's own environment (no passwd
+    fallback when HOME is unset) and PWD as the working folder the guard tracks through cd; None when unknown."""
     if name in STATE['vars']:
         return STATE['vars'][name]
-    if (name == 'HOME' and name not in STATE['unknown'] and '*' not in STATE['restricted']
-            and name not in STATE['pinherit']):
-        return os.environ.get('HOME')  # no passwd fallback when the original shell's HOME was unset
+    if name in STATE['unknown'] or '*' in STATE['restricted'] or name in STATE['pinherit']:
+        return None
+    if name in ('HOME', 'TMPDIR'):
+        return os.environ.get(name)
+    if name == 'PWD':
+        return STATE['cwd']
     return None
 
 
@@ -1796,16 +1859,155 @@ def unresolved_path(value, source):
     return True
 
 
+def computed_marks(token):
+    """{marker: output} for the command substitutions in token whose output the guard computes ($(pwd))."""
+    marks = getattr(token, 'substitution_map', None) or {}
+    out = {}
+    for marker, body in marks.items():
+        value = substitution_value(body)
+        if value is not None:
+            out[marker] = value
+    return out
+
+
 def unknown_expansion(token):
     """An active expansion with no known value; a literal dollar in a known value is never expanded again."""
-    if getattr(token, 'substitution_scripts', ()):
+    scripts = getattr(token, 'substitution_scripts', ())
+    computed = computed_marks(token) if scripts else {}
+    if scripts and len(computed) < len(scripts):
         return True
     sites = getattr(token, 'expansion_sites', None)
     if sites is None:
         return bool(re.search(r'[$`]', token))
     refs = [m for m in STRICT_REF.finditer(token) if m.start() in sites]
     return bool(sites - {m.start() for m in refs}) or any(
-        known_variable(m.group(1) or m.group(2)) is None for m in refs)
+        (m.group(1) or m.group(2)) not in computed and known_variable(m.group(1) or m.group(2)) is None for m in refs)
+
+
+SIMPLE_BODY = re.compile(r'^[\w \t./:=+@,%-]*$')
+
+
+def substitution_value(body, places=False):
+    """What a command substitution prints when the guard can tell without running anything: $(pwd) (the tracked
+    folder) anywhere; with places (a cd operand, or an assignment right before &&, where the empty output of a failure
+    is accounted for), $(mktemp ...) and $(git rev-parse --show-toplevel) too. None otherwise, or when a function the
+    script defines, or a changed PATH, could stand in for the program."""
+    if not SIMPLE_BODY.match(body or '') or STATE.get('functions_defined'):
+        return None
+    words = body.split()
+    if words in (['pwd'], ['pwd', '-L']):
+        return STATE['cwd']
+    if words == ['pwd', '-P']:
+        return os.path.realpath(STATE['cwd']) if STATE['cwd'] is not None else None
+    if not places or 'PATH' in STATE['vars'] or 'PATH' in STATE['unknown'] or 'PATH' in STATE['penv']:
+        return None
+    if words[:1] == ['mktemp']:
+        return mktemp_value(words[1:])
+    if words == ['git', 'rev-parse', '--show-toplevel']:
+        return toplevel_value()
+    return None
+
+
+def tmpdir_value():
+    """TMPDIR as mktemp sees it: the hook's own environment, unless the script sets or may have changed it (None)."""
+    if 'TMPDIR' in STATE['vars'] or 'TMPDIR' in STATE['unknown'] or 'TMPDIR' in STATE['penv'] or \
+            '*' in STATE['restricted']:
+        return None
+    return os.environ.get('TMPDIR') or ''
+
+
+def mktemp_value(words):
+    """The path `mktemp [-d] [-q] [-u] [-t] [-p DIR|--tmpdir[=DIR]] [--suffix=S] [TEMPLATE]` prints, its random part
+    left as the template's X's; None for another form. Without a template, or with -t, -p or --tmpdir, it is made in
+    DIR, else $TMPDIR, else /tmp (GNU and BSD alike); a template without them is relative to the current folder."""
+    template, folder, in_tmp, suffix, k = None, None, False, '', 0
+    while k < len(words):
+        w = words[k]
+        if w in ('--directory', '--quiet', '--dry-run'):
+            pass
+        elif w == '--tmpdir' or w.startswith('--tmpdir='):
+            in_tmp, folder = True, (w.split('=', 1)[1] or None) if '=' in w else folder
+        elif w.startswith('--suffix='):
+            suffix = w.split('=', 1)[1]
+        elif w.startswith('-') and len(w) > 1 and not w.startswith('--'):
+            for n, ch in enumerate(w[1:], 1):
+                if ch == 't':
+                    in_tmp = True
+                elif ch == 'p':
+                    folder = w[n + 1:] or (words[k + 1] if k + 1 < len(words) else '')
+                    k += not w[n + 1:]
+                    in_tmp = True
+                    break
+                elif ch not in 'dqu':
+                    return None
+        elif template is None and not w.startswith('-'):
+            template = w
+        else:
+            return None
+        k += 1
+    if '$' in (template or '') + (folder or '') + suffix or '/' in suffix:
+        return None
+    if template and '/' in template:
+        if in_tmp:
+            return None
+        base, name = os.path.split(template)
+        base = base if os.path.isabs(os.path.expanduser(base)) else (
+            os.path.join(STATE['cwd'], base) if STATE['cwd'] is not None else None)
+    elif template and not in_tmp:
+        base, name = STATE['cwd'], template
+    else:
+        tmp = tmpdir_value()
+        if tmp is None or (folder and tmp and os.path.normpath(folder) != os.path.normpath(tmp)):
+            return None  # GNU -t prefers $TMPDIR to -p's folder, BSD and GNU -p the folder: only one value is sure
+        base, name = folder or tmp or '/tmp', template or 'tmp.XXXXXXXXXX'
+        if not os.path.isabs(os.path.expanduser(base)):
+            base = os.path.join(STATE['cwd'], base) if STATE['cwd'] is not None else None
+    if base is None or not name:
+        return None
+    pattern = re.sub(r'X+$', lambda m: '?' * len(m.group(0)), name + 'X' * (3 * ('X' not in name)))
+    if any(len(parts) == 1 and fnmatch.fnmatchcase(_fold(pattern), parts[0]) for parts in PROTECTED.names):
+        return None  # its random part could spell a protected name
+    return os.path.join(os.path.expanduser(base), name + suffix)
+
+
+def toplevel_value():
+    """What `git rev-parse --show-toplevel` prints in the tracked folder, found on disk as git finds it ('' when no
+    repository holds it: git prints nothing); None when the folder is unknown or a variable or core.worktree could
+    move it."""
+    where = STATE['cwd']
+    if where is None:
+        return None
+    for name in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_CEILING_DIRECTORIES', 'GIT_DISCOVERY_ACROSS_FILESYSTEM',
+                 'GIT_COMMON_DIR'):
+        if name in STATE['penv'] or name in STATE['vars'] or name in STATE['unknown'] or os.environ.get(name):
+            return None
+    here = os.path.realpath(where)
+    while True:
+        dot = os.path.join(here, '.git')
+        if os.path.isdir(dot):
+            try:
+                with open(os.path.join(dot, 'config'), encoding='utf-8', errors='replace') as fh:
+                    text = fh.read(1 << 16)
+            except OSError:
+                text = ''
+            return None if re.search(r'(?im)^\s*worktree\s*=', text) else here
+        if os.path.isfile(dot):
+            return here
+        up = os.path.dirname(here)
+        if up == here:
+            return ''
+        here = up
+
+
+def placed_substitution(token):
+    """The output of the one command substitution token consists of, when the guard computes it for a cd operand or an
+    assignment right before && (substitution_value with places); None otherwise."""
+    source = getattr(token, 'source_operand', token)
+    m = re.fullmatch(r'(?:[A-Za-z_][A-Za-z0-9_]*=)?\$\{(__agent_core_substitution_\d+)\}', str(source))
+    marks = getattr(source, 'substitution_map', None) or {}
+    if not m or m.group(1) not in marks:
+        return None
+    return substitution_value(marks[m.group(1)], places=True)
 
 
 
@@ -2385,8 +2587,9 @@ def rm_decision(args):
     if whole and not PROTECTED.hit(here, ancestor=True) and not any(
             PROTECTED.hit(t, ancestor=True) for t in targets if not GLOB.search(t)):
         return 'deny', MSG['rm_cwd']
-    if any(PROTECTED.hit(t, ancestor=recursive) for t in targets):
-        return 'deny', MSG['lake']
+    got = first_hit(PROTECTED.hit(t, ancestor=recursive) for t in targets)
+    if got:
+        return lake_deny(got)
     if recoverable_files(targets):
         return 'deny', MSG['rm']
     if whole:
@@ -2606,9 +2809,10 @@ def opaque_sql_operands(prog, args):
 
 
 def sql_decision(prog, args):
-    if prog in ('sqlite3', 'duckdb') and any(PROTECTED.hit(m.group(1)) and not PROTECTED.backup(m.group(1))
-            for a in args for m in DB_DUMP_TO.finditer(a)):
-        return 'deny', MSG['lake']
+    got = first_hit(PROTECTED.hit(m.group(1)) for a in args for m in DB_DUMP_TO.finditer(a)
+                    if not PROTECTED.backup(m.group(1))) if prog in ('sqlite3', 'duckdb') else False
+    if got:
+        return lake_deny(got)
     if opaque_sql_operands(prog, args):
         return 'deny', MSG['sql']
     if not any(DESTRUCTIVE_SQL.search(t) for t in sql_texts(args)):
@@ -2650,8 +2854,10 @@ def supabase_decision(args):
 
 def expand(tok):
     sites = getattr(tok, 'expansion_sites', None)
+    computed = computed_marks(tok) if getattr(tok, 'substitution_scripts', ()) else {}
+
     def value(match):
-        known = known_variable(match.group(1))
+        known = computed[match.group(1)] if match.group(1) in computed else known_variable(match.group(1))
         return match.group(0) if known is None else known
     return VAR_REF.sub(lambda m: value(m) if sites is None or m.start() in sites else m.group(0), tok)
 
@@ -2868,6 +3074,14 @@ def change_dir(args):
     """Track cd/pushd. The folder becomes unknown (None) for cd -, $VAR, a glob, ~user, a relative path from an unknown
     folder, and a folder that does not exist unless && makes sure the rest only runs after a good cd."""
     target = next((a for a in args if a == '-' or not a.startswith('-')), None)
+    computed = placed_substitution(target) if target is not None else None
+    if computed is not None:
+        old = STATE['cwd']
+        if old is None or computed in ('', old):
+            set_cwd(old)  # git found no repository (it prints nothing, and cd "" stays), or $(pwd)
+        else:
+            set_cwd(None, (old, os.path.normpath(computed)))  # a failure prints nothing, and cd "" stays put
+        return
     if target is None:
         target = known_variable('HOME')
     if target is None or target == '-' or GLOB.search(target) or '$' in target or '`' in target or re.match(r'^~[^/]', target):
@@ -3215,6 +3429,11 @@ def analyze_command(toks, depth, raw=None, mutations=None):
     if assigns and len(assigns) == len(plain):
         for t in assigns:
             k, v = expand(t).split('=', 1)
+            computed = placed_substitution(t) if STATE['sep'] == '&&' else None
+            if computed:  # the && after it runs only when the substitution succeeded
+                set_variable(k, computed, False)
+                STATE.setdefault('chain_names', set()).add(k)
+                continue
             set_variable(k, v, unknown_expansion(t))
         return None
     STATE['penv'] = dict(STATE['pinherit'], **prefix_env(toks))
@@ -3351,25 +3570,31 @@ def analyze_command(toks, depth, raw=None, mutations=None):
         sources = [x for x in p if x != dest]
         if any(is_worktree(x) for x in sources):
             return 'deny', MSG['mv_wt']
-        if any(PROTECTED.hit(x, ancestor=True) for x in sources) or (dest and PROTECTED.hit(dest)):
-            return 'deny', MSG['lake']
+        got = first_hit([PROTECTED.hit(x, ancestor=True) for x in sources] + [PROTECTED.hit(dest) if dest else False])
+        if got:
+            return lake_deny(got)
         return move_decision(dest, sources, depth)
     if prog in ('cp', 'rsync', 'ditto', 'install', 'scp'):
         dest, p = destination(args, {'rsync': 'BeT@fM', 'scp': 'PioFclSJ', 'install': 'gmoSt'}.get(prog, 't'))
-        if dest and PROTECTED.hit(dest) and (prog != 'scp' or not re.match(r'^[^/]*:', dest)):
-            return 'deny', MSG['lake']  # scp: only a local destination (no host: before its first slash) is written here
+        got = PROTECTED.hit(dest) if dest and (prog != 'scp' or not re.match(r'^[^/]*:', dest)) else False
+        if got:
+            return lake_deny(got)  # scp: only a local destination (no host: before its first slash) is written here
         if prog == 'rsync':
             for target in rsync_targets(args):
                 token = target if isinstance(target, ExpandedOperand) else operand_value(target, target)
-                if PROTECTED.hit(token, ancestor=getattr(token, 'ancestor', False)):
-                    return 'deny', MSG['lake']
+                got = PROTECTED.hit(token, ancestor=getattr(token, 'ancestor', False))
+                if got:
+                    return lake_deny(got)
         if prog == 'install':
             values, flags, operands = gnu_options(args, 'gmoSt', INSTALL_VALUES, INSTALL_FLAGS)
-            if flags & {'-d', '--directory'} and any(PROTECTED.hit(x) for x in operands):
-                return 'deny', MSG['lake']  # install -d creates every operand as a folder
+            got = first_hit(PROTECTED.hit(x) for x in operands) if flags & {'-d', '--directory'} else False
+            if got:
+                return lake_deny(got)  # install -d creates every operand as a folder
         short, longs, _ = flag_parts(args, value_opts={'-t', '--target-directory', '-S', '--suffix'}, value_letters='tS')
-        if prog == 'cp' and ('l' in short or '--link' in longs) and any(PROTECTED.hit(x) for x in p if x != dest):
-            return 'deny', MSG['hardlink_source']
+        got = first_hit(PROTECTED.hit(x) for x in p if x != dest) if prog == 'cp' and (
+            'l' in short or '--link' in longs) else False
+        if got:
+            return ('deny', MSG['hardlink_source']) if got is True else lake_deny(got)
         if prog == 'cp' and dest and not (short & {'l', 's'} or longs & {'--link', '--symbolic-link',
                                                                       '--remove-destination'}):
             written = [dest] if not os.path.isdir(resolve(dest)) else [
@@ -3386,8 +3611,9 @@ def analyze_command(toks, depth, raw=None, mutations=None):
         if decision:
             return decision
     if prog in LAKE_WRITERS:
-        if any(PROTECTED.hit(a) for a in args if not a.startswith('-')):
-            return 'deny', MSG['lake']
+        got = first_hit(PROTECTED.hit(a) for a in args if not a.startswith('-'))
+        if got:
+            return lake_deny(got)
         links = max([PROTECTED.linked(a) for a in args if not a.startswith('-')] or [0]) \
             if prog in ('tee', 'truncate', 'chmod', 'chown', 'touch', 'shred') else 0
         return ('deny', MSG['hardlink'] % links) if links else None
@@ -3405,22 +3631,26 @@ def analyze_command(toks, depth, raw=None, mutations=None):
             dest, sources = under('.', os.path.basename(operands[0].rstrip('/')) or operands[0]), operands
         else:
             dest, sources = None, []
-        if dest and PROTECTED.hit(dest):
-            return 'deny', MSG['lake']
+        got = PROTECTED.hit(dest) if dest else False
+        if got:
+            return lake_deny(got)
         symbolic = prog == 'ln' and flags & {'-s', '--symbolic'}
-        if not symbolic and any(PROTECTED.hit(x) for x in sources):
-            return 'deny', MSG['hardlink_source']  # a hard link is the protected file itself, under a new name
+        got = first_hit(PROTECTED.hit(x) for x in sources) if not symbolic else False
+        if got:  # a hard link is the protected file itself, under a new name
+            return ('deny', MSG['hardlink_source']) if got is True else lake_deny(got)
         return None
     if prog in SED_NAMES + ('perl',) and in_place(prog, args):
-        if any(PROTECTED.hit(f) for f in inplace_files(prog, args)):
-            return 'deny', MSG['lake']
+        got = first_hit(PROTECTED.hit(f) for f in inplace_files(prog, args))
+        if got:
+            return lake_deny(got)
     if prog in ('sqlite3', 'duckdb'):
         p = flag_parts(args, value_opts={'-cmd', '-init', '-separator', '-nullvalue', '-newline', '-vfs'})[2]
         readonly = '-readonly' in args or '--readonly' in args or bool(p and re.search(r'[?&](mode=ro|immutable=1)', p[0]))
-        if p and PROTECTED.hit(p[0]) and not PROTECTED.backup(p[0]) and not readonly:
+        got = PROTECTED.hit(p[0]) if p and not PROTECTED.backup(p[0]) and not readonly else False
+        if got:
             sql = ' '.join(p[1:])
             if not sql or DB_WRITE.search(sql) or any(a.startswith('<') for a in args):
-                return 'deny', MSG['lake']
+                return lake_deny(got)
         return None
     if prog in READERS:
         return ('deny', MSG['env']) if reads_env(prog, args) else None
@@ -3483,6 +3713,26 @@ def join_tok(base, path):
     return token
 
 
+def placed_text(source):
+    """The text of the file source names (a diff or patch file, a < redirect), relative to the tracked folder; an
+    Unplaced when the guard cannot tell which file that is (a variable, or a relative name while the folder is
+    unknown), None when it cannot read it."""
+    value = expand(source)
+    if unresolved_path(value, source):
+        return Unplaced(source, UNKNOWN_VALUE)
+    if STATE['cwd'] is None and not os.path.isabs(os.path.expanduser(value)):
+        return Unplaced(source, UNKNOWN_FOLDER)
+    return read_text(value)
+
+
+def unread(texts, what):
+    """The deny for texts (stdin_texts, placed_text) the guard could not read: an Unplaced names its file."""
+    for text in texts:
+        if isinstance(text, Unplaced):
+            return lake_deny(text)
+    return ('deny', MSG['writer_unknown'] % what) if None in texts else None
+
+
 def stdin_texts(redirs):
     """[text] a command reads on stdin: its heredocs, here-strings and < files, else the text the previous pipeline
     stage prints; None in the list for a source the guard cannot read. [] when it reads no stdin the guard can see."""
@@ -3494,8 +3744,7 @@ def stdin_texts(redirs):
             value = expand(target)
             texts.append(None if unresolved_path(value, target) else value + '\n')
         elif op == '<':
-            value = expand(target)
-            texts.append(None if unresolved_path(value, target) else read_text(value))
+            texts.append(placed_text(target))
     if not texts and STATE['pipe']:
         texts.append(piped_text(STATE['pipe'][-1]))
     return texts
@@ -3621,13 +3870,14 @@ def apply_patch_decision(args, redirs):
     else:
         texts = stdin_texts(redirs)
     for text in texts:
-        if text is None:
-            return 'deny', MSG['writer_unknown'] % 'a patch the guard cannot read'
+        if text is None or isinstance(text, Unplaced):
+            return unread([text], 'a patch the guard cannot read')
         parsed, named = _patch_text_paths(text)
         for path in named:
             for spelling in (path, './' + path if path.startswith('~') else path):
-                if PROTECTED.hit(literal_path(spelling)):
-                    return 'deny', MSG['lake']
+                got = PROTECTED.hit(literal_path(spelling))
+                if got:
+                    return lake_deny(got)
         if parsed is None:
             return 'deny', MSG['writer_unknown'] % 'a patch that is not in apply_patch form'
     return None
@@ -3674,29 +3924,28 @@ def patch_decision(args, redirs):
         targets.append(base)
     if plain:  # patch [options] originalfile [patchfile]: the original is the file it changes
         targets.append(plain[0] if base is None else join_tok(base, plain[0]))
-    if any(PROTECTED.hit(t if isinstance(t, ExpandedOperand) else operand_value(t, t)) for t in targets
-           if t and t != '-'):
-        return 'deny', MSG['lake']
+    got = first_hit(PROTECTED.hit(t if isinstance(t, ExpandedOperand) else operand_value(t, t)) for t in targets
+                    if t and t != '-')
+    if got:
+        return lake_deny(got)
     source = (values.get('i') or plain[1:2] or [None])[-1]
-    if source and source != '-':
-        value = expand(source)
-        texts = [None if unresolved_path(value, source) else read_text(value)]
-    else:
-        texts = stdin_texts(redirs)
-    if None in texts:
-        return 'deny', MSG['writer_unknown'] % 'a diff the guard cannot read'
+    texts = [placed_text(source)] if source and source != '-' else stdin_texts(redirs)
+    decision = unread(texts, 'a diff the guard cannot read')
+    if decision:
+        return decision
     where = None
     if base is not None:
         where = base if isinstance(base, ExpandedOperand) else operand_value(base, base)
         if not os.path.isabs(os.path.expanduser(where)):
-            where = join_tok(STATE['cwd'], where) if STATE['cwd'] is not None else None
-            if where is None:
-                return 'deny', MSG['lake']  # -d into a folder the guard cannot place
+            if STATE['cwd'] is None:
+                return lake_deny(Unplaced(where, UNKNOWN_FOLDER))  # -d into a folder the guard cannot place
+            where = join_tok(STATE['cwd'], where)
     depth = strip_depth(values.get('p'), 'base')  # GNU patch without -p opens the base name
     for text in texts:
         for path in diff_paths(text, depth):
-            if PROTECTED.hit(literal_path(path, where)):
-                return 'deny', MSG['lake']
+            got = PROTECTED.hit(literal_path(path, where))
+            if got:
+                return lake_deny(got)
     return None
 
 
@@ -3750,8 +3999,9 @@ def git_apply_decision(rest, where, tree, redirs, known):
         k += 1
     if not modes & {'--apply'} and modes & {'--check', '--stat', '--numstat', '--summary', '--cached'}:
         return None
-    if any(PROTECTED.hit(o) for o in outputs if o):
-        return 'deny', MSG['lake']
+    got = first_hit(PROTECTED.hit(o) for o in outputs if o)
+    if got:
+        return lake_deny(got)
     if tree == '':
         return 'deny', MSG['writer_unknown'] % 'a work tree the guard cannot tell'
     texts = []
@@ -3760,20 +4010,28 @@ def git_apply_decision(rest, where, tree, redirs, known):
             texts += stdin_texts(redirs)
             continue
         value = expand(f)
-        texts.append(None if unresolved_path(value, f) else read_text(os.path.join(where, os.path.expanduser(value))))
-    if None in texts:
-        return 'deny', MSG['writer_unknown'] % 'a diff the guard cannot read'
+        if unresolved_path(value, f):
+            texts.append(Unplaced(f, UNKNOWN_VALUE))
+        elif not known and not os.path.isabs(os.path.expanduser(value)):
+            texts.append(Unplaced(f, UNKNOWN_FOLDER))
+        else:
+            texts.append(read_text(os.path.join(where, os.path.expanduser(value))))
+    decision = unread(texts, 'a diff the guard cannot read')
+    if decision:
+        return decision
     if not texts:
         return None
-    if not known:
-        return 'deny', MSG['lake']  # the folder it applies in is unknown
+    if not known:  # the folder it applies in is unknown: name a path of the diff
+        named = sorted(p for text in texts for p in diff_paths(text, strip_depth(depths, {0, 1})) if p)
+        return lake_deny(Unplaced(literal_path(named[0] if named else '-'), UNKNOWN_FOLDER))
     bases = {b for b in (tree, _repo_root(where), where) if b}
     depth = strip_depth(depths, {0, 1})
     for text in texts:
         for path in diff_paths(text, depth):
             for base in bases:
-                if PROTECTED.hit(literal_path(os.path.join(prefix or '', path), base)):
-                    return 'deny', MSG['lake']
+                got = PROTECTED.hit(literal_path(os.path.join(prefix or '', path), base))
+                if got:
+                    return lake_deny(got)
     return None
 
 
@@ -4343,6 +4601,7 @@ def check_tokens(tokens, depth, deferred=False, mutations=None):
                 return 'deny', MSG['deep']
             if kind == 'function':
                 STATE['body_file_unstable'] = True  # a defined function can replace the apparent producer of a body
+                STATE['functions_defined'] = True  # and the program a command substitution names
                 saved = (STATE['cwd'], dict(STATE['vars']), set(STATE['restricted']), set(STATE['unknown']), STATE['cwd_candidates'])
                 writes = set()
                 was_deferred, STATE['deferred_body'] = STATE['deferred_body'], True
@@ -4420,6 +4679,7 @@ def check_tokens(tokens, depth, deferred=False, mutations=None):
                 old_vars, old_cwd = dict(STATE['vars']), STATE['cwd']
                 old_restricted = set(STATE['restricted'])
                 old_unknown = set(STATE['unknown'])
+                STATE.pop('chain_names', None)
                 try:
                     decision = analyze(cmd, depth, mutations=mutations)
                     note_body_file_writes(cmd)
@@ -4452,6 +4712,13 @@ def check_tokens(tokens, depth, deferred=False, mutations=None):
                         cond_cd = (old_cwd, STATE['cwd']) if before not in ('&&', '||') and old_cwd is not None and STATE['cwd'] is not None else True
                     else:
                         set_cwd(None)
+                chained = STATE.pop('chain_names', None)
+                if chained and not saved:  # a value from $(mktemp ...): known only along this && chain
+                    if after == '&&' and before != '||' and not scoped:
+                        cond_vars.update(chained)
+                    else:
+                        for name in chained:
+                            invalidate_variable(name)
                 if names and before in PIPES and after not in PIPES:
                     STATE['restricted'].update(restricted_added)
                     for name in names:
@@ -4502,6 +4769,7 @@ def check_script_body(text, depth=0, mutations=None):
     if depth == 0:
         STATE['moved'] = False
         STATE['body_file_unstable'] = False
+        STATE['functions_defined'] = False
         STATE['substitution_budget'] = MAX_SUBSTITUTIONS
     try:
         norm = normalize(text)
@@ -5490,6 +5758,7 @@ def execution_tokens(norm):
                    if marker in scripts}
         associated.update(matches)
         token.substitution_scripts = tuple(body for body, _ in matches.values())
+        token.substitution_map = {marker: body for marker, (body, process) in matches.items() if not process}
         token.process_substitution = any(process for _, process in matches.values())
     if associated != set(scripts):
         raise TooDeep()  # malformed scope must not discard an extracted script instead of checking it

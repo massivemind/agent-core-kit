@@ -130,7 +130,7 @@ class RoutineCommandsPass(unittest.TestCase):
                     'rm -rf package-lock.js?n', 'rm -rf package-lock.json{,}', 'rm -rf ~/package-lock.json'],
                    'deny', cwd=self.cwd, key='rm', tail=' && true')
         self.check(['rm -rf lake-*/x.csv'], 'deny', cwd=self.cwd, key='lake', tail=' && true')
-        self.check(['rm -rf $X/package-lock.json'], 'deny', cwd=self.cwd, key='lake', tail=' && true')
+        self.check(['rm -rf $X/package-lock.json'], 'deny', cwd=self.cwd, key='unplaced', tail=' && true')
         self.check(['rm -rf *'], 'deny', cwd=self.cwd, key='rm_cwd', tail=' && true')
 
     def test_a_file_check_holds_only_for_a_first_rm_with_nothing_beside_it(self):

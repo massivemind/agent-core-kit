@@ -45,7 +45,10 @@ class Cases(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 decision, out = bash(cmd, cwd=cwd, local=local)
                 self.assertEqual(decision, 'deny', cmd)
-                self.assertEqual(why(out), want, cmd)
+                if message == 'unplaced':  # it names the target, so only its start is fixed
+                    self.assertTrue(why(out).startswith(want.split('%s')[0]), why(out))
+                else:
+                    self.assertEqual(why(out), want, cmd)
 
     def never_direct(self, commands, cwd=WORK):
         """Not run as typed: denied, or (a lone rm of plain paths) rewritten to the trash."""
@@ -114,20 +117,21 @@ class HiddenRecursiveDeletes(Cases):
         self.denied(['(cd /tmp); rm -rf src', '(cd /tmp && ls); rm -rf src', '( cd /tmp ) && rm -rf src', '(cd /tmp)&& rm -rf src',
                      'echo $(cd /tmp); rm -rf src', 'bash -c "cd /tmp"; rm -rf src', 'bash -c "cd /tmp && true" ; rm -rf src',
                      'cd /tmp | cat; rm -rf src', 'cd /tmp & rm -rf src'])
-        self.denied(['echo | cd /tmp; rm -rf src'], message='lake')
+        self.denied(['echo | cd /tmp; rm -rf src'], message='unplaced')
         self.passes(['(cd /tmp && rm -rf src)', 'cd /tmp && (ls; rm -rf src)', 'bash -c "cd /tmp && rm -rf src"', 'cd /tmp && rm -rf src',
                      '{ cd /tmp; rm -rf src; }', 'cd /tmp; rm -rf src'])
 
     def test_cd_minus_or_an_unknown_target_makes_the_folder_unknown(self):
-        self.denied(['cd /tmp && cd - && rm -rf src', 'cd /tmp && cd "$WHERE" && rm -rf src', 'cd /tmp && cd $(pwd)/.. && rm -rf src',
+        self.denied(['cd /tmp && cd - && rm -rf src', 'cd /tmp && cd "$WHERE" && rm -rf src',
                      'cd /tmp && cd ~root && rm -rf src', 'cd /tmp && cd /tmp/* && rm -rf src', 'cd /tmp && popd && rm -rf src',
-                     'cd - && rm -rf node_modules'], message='lake')
+                     'cd - && rm -rf node_modules'], message='unplaced')
+        self.denied(['cd /tmp && cd $(pwd)/.. && rm -rf src'])  # $(pwd) is the tracked /tmp: this deletes /src
         self.passes(['cd /tmp && cd sub && rm -rf src', 'cd /tmp && rm -rf /tmp/x', 'cd - && rm -rf /tmp/x', 'pushd /tmp && rm -rf src'])
-        self.denied(['cd - && rm -rf .', 'cd - && rm -rf ..'], message='lake')
+        self.denied(['cd - && rm -rf .', 'cd - && rm -rf ..'], message='unplaced')
 
     def test_a_cd_into_a_missing_folder_only_counts_when_and_and_guards_the_rest(self):
         self.denied(['cd /tmp/does-not-exist-1; rm -rf src', 'cd /tmp/does-not-exist-1 || true; rm -rf src',
-                     'cd /tmp/does-not-exist-1\nrm -rf src'], message='lake')
+                     'cd /tmp/does-not-exist-1\nrm -rf src'], message='unplaced')
         self.passes(['cd /tmp/does-not-exist-1 && rm -rf src', 'mkdir -p /tmp/does-not-exist-1 && cd /tmp/does-not-exist-1 && rm -rf src'])
 
     def test_dotdot_and_variables_are_never_disposable(self):
@@ -136,11 +140,19 @@ class HiddenRecursiveDeletes(Cases):
                            'rm -rf node_modules/..', 'rm -rf ../dist', 'rm -rf "$HOME/proj"', 'rm -rf "${TMPDIR}x/y"', 'rm -rf "$(mktemp -d; id)"'])
         # inside a compound command nothing is rewritten, so the same targets are plain denials
         self.denied([c + ' && true' for c in ('rm -rf /tmp/x/..', 'rm -rf ../dist')])
-        self.denied([c + ' && true' for c in ('rm -rf "$TMPDIR/../.."', 'rm -rf "$OTHER/x"',
-                                              'rm -rf "$TMPDIR"', 'rm -rf "$(mktemp -d)/../.."')], message='lake')
+        self.denied([c + ' && true' for c in ('rm -rf "$OTHER/x"', 'rm -rf "$(mktemp -d)/../.."')], message='unplaced')
+        for cmd in ('rm -rf "$TMPDIR/../.." && true', 'rm -rf "$TMPDIR" && true', 'rm -rf "$TMPDIR/../../etc" && true'):
+            with self.subTest(cmd=cmd):  # $TMPDIR is the hook's own: these name its parents, or the folder itself
+                self.assertEqual(bash(cmd, cwd=WORK, env={'TMPDIR': tempfile.gettempdir()})[0], 'deny')
         self.denied(['rm -rf node_modules/.. && true', 'rm -rf ../project && true', 'rm -rf ~+ && true'], message='rm_cwd')  # the working folder
-        self.denied(['rm -rf "$TMPDIR/x"', 'rm -rf ${TMPDIR}/x/y', 'rm -rf "${TMPDIR:-/tmp}/x"', 'rm -rf "$(mktemp -d)"',
-                     'rm -rf "$(mktemp -d)/sub"', 'D="$(mktemp -d)"; rm -rf "$D/x"'], message='lake')
+        self.denied(['rm -rf "${TMPDIR:-/tmp}/x"', 'rm -rf "$(mktemp -d)"', 'rm -rf "$(mktemp -d)/sub"',
+                     'D="$(mktemp -d)"; rm -rf "$D/x"'], message='unplaced')
+        temp = os.path.realpath(tempfile.mkdtemp(prefix='akit-ownt-'))
+        self.addCleanup(shutil.rmtree, temp, True)
+        for cmd in ('rm -rf "$TMPDIR/x"', 'rm -rf ${TMPDIR}/x/y', 'D="$(mktemp -d)" && rm -rf "$D/x"'):
+            with self.subTest(cmd=cmd):  # the hook's own temp folder, a temp root (README, Temp)
+                self.assertIsNone(bash(cmd + ' && true', cwd=WORK, env={'TMPDIR': temp})[0])
+                self.assertEqual(bash(cmd + ' && true', cwd=WORK, env={'TMPDIR': os.path.expanduser('~')})[0], 'deny')
         self.passes(['rm -rf /tmp/a/b', 'rm -rf node_modules'])
 
     def test_a_variable_set_earlier_is_expanded_before_judging(self):
@@ -756,8 +768,8 @@ class ProtectedPaths(Cases):
 
     def test_unresolvable_targets_remain_protected(self):
         local = make_local(config=self.PATH)
-        self.denied(['touch "$ROOT/clients/acme/data/x"', 'cd - && touch clients/acme/data/x'], message='lake', local=local)
-        self.denied(['touch "$ROOT/data/x"', 'cd - && touch data/x', 'touch "$ROOT/other/x"'], message='lake', local=local)
+        self.denied(['touch "$ROOT/clients/acme/data/x"', 'cd - && touch clients/acme/data/x'], message='unplaced', local=local)
+        self.denied(['touch "$ROOT/data/x"', 'cd - && touch data/x', 'touch "$ROOT/other/x"'], message='unplaced', local=local)
         self.passes(['touch /tmp/guard-control'], local=local)
 
     def test_backups_below_a_path_entry_stay_allowed(self):
