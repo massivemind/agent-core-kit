@@ -240,10 +240,20 @@ class GitBypasses(Cases):
 
     def test_a_substitution_as_a_pathspec_cannot_be_judged(self):
         self.denied(['git add "$(git rev-parse --show-toplevel)"', 'git add $(git rev-parse --show-toplevel)', 'git add `git rev-parse --show-toplevel`',
-                     'git add src "$(pwd)"', 'git add "$(echo .)"',
+                     'git add "$(echo .)"',
                      'git add "$FILE"'],  # the tokenizer loses the quotes, and an unquoted $FILE may hold several words
                     message='stage')
         self.passes(['git add src/app.py "docs/my file.md"'])
+        # Round 4 (2d9898a, review AGENT-CORE-KIT-FIX-REVIEW-3 M3) resolves $(pwd) to the folder the guard tracks: WORK
+        # is no repo, so there it stages nothing; at a repo's top it is the whole tree, and stays a staging deny
+        self.passes(['git add src "$(pwd)"'])
+        repo = os.path.realpath(tempfile.mkdtemp(prefix='akit-add-'))
+        self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
+        os.makedirs(os.path.join(repo, 'src'))
+        git('init', '-q', cwd=repo)
+        self.denied(['git add src "$(pwd)"', 'git add "$(pwd)"'], message='stage', cwd=repo)
+        self.denied(['git add "$(pwd)/.."'], message='stage', cwd=os.path.join(repo, 'src'))
+        self.passes(['git add "$(pwd)/app.py"'], cwd=os.path.join(repo, 'src'))
 
     def test_clean_is_blocked_unless_it_is_a_dry_run(self):
         self.denied(['git -c clean.requireForce=false clean -d', 'git -c clean.requireForce=false clean', 'git clean', 'git clean -d',

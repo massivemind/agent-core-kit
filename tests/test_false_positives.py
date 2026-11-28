@@ -184,24 +184,60 @@ class RoutineCommandsPass(unittest.TestCase):
 
     def test_unknown_build_folders_cannot_skip_file_and_database_inspection(self):
         local = make_local(config={'user_name': 'Alex', 'protected_dirs': []})
-        for cmd in ('cd "$(git rev-parse --show-toplevel)" && rm -rf dist', 'cd $REPO && rm -rf node_modules',
-                    'cd $REPO && rm -rf packages/web/.next', 'cd $REPO && rm -rf dist .turbo'):
+        for cmd in ('cd $REPO && rm -rf node_modules', 'cd $REPO && rm -rf packages/web/.next', 'cd $REPO && rm -rf dist .turbo'):
             with self.subTest(cmd=cmd):
                 self.assertEqual(bash(cmd, cwd=REPO, local=local)[0], 'deny')
         for cmd in ('cd $REPO && rm -rf src', 'cd $REPO && rm -rf .', 'cd $REPO && rm -rf ..', 'cd $REPO && rm -rf ../dist',
                     'cd $REPO && rm -rf dist/..', 'cd $REPO && rm -rf *', 'rm -rf $d/dist', 'rm -rf "$d/dist"',
                     'for d in "src docs"; do rm -rf $d/dist; done', 'for d in packages/*; do rm -rf "$d/dist"; done',
-                    'rm -rf $HOME/.cache', 'rm -rf "$(pwd)/dist"', 'rm -rf "${d:-x}/dist"'):
+                    'rm -rf $HOME/.cache', 'rm -rf "${d:-x}/dist"'):
             with self.subTest(cmd=cmd):
                 self.assertEqual(bash(cmd + ' && true', cwd=REPO, local=local)[0], 'deny')
+        # Round 4 (2d9898a, review AGENT-CORE-KIT-FIX-REVIEW-3 M3) resolves $(pwd) and
+        # cd "$(git rev-parse --show-toplevel)": both name REPO itself here (outside a
+        # repo git prints nothing and cd "" stays put), so dist is a build folder of the folder the guard tracks. In a
+        # real repo they keep the trash rule for every folder that is not a build folder: see
+        # test_the_resolved_forms_keep_the_trash_and_staging_rules_in_a_repo.
+        for cmd in ('cd "$(git rev-parse --show-toplevel)" && rm -rf dist', 'rm -rf "$(pwd)/dist"'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(bash(cmd + ' && true', cwd=REPO, local=local)[0], None)
+
+    def test_the_resolved_forms_keep_the_trash_and_staging_rules_in_a_repo(self):
+        repo = os.path.realpath(tempfile.mkdtemp(prefix='akit-resolved-'))
+        self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
+        for folder in ('src', 'dist', os.path.join('sub', 'dist')):
+            os.makedirs(os.path.join(repo, folder))
+        subprocess.run(['git', 'init', '-q', repo], check=True, capture_output=True)
+        local = make_local(config={'user_name': 'Alex', 'protected_dirs': []})
+        self.addCleanup(shutil.rmtree, local, True)
+        env = {'HOME': os.path.dirname(repo)}  # the repo's folder is the home folder: no temp root holds the repo
+        for cmd in ('cd "$(git rev-parse --show-toplevel)" && rm -rf src', 'rm -rf "$(pwd)/src"', 'rm -rf "$(pwd)"',
+                    'cd "$(pwd)" && rm -rf src', 'cd sub && cd "$(git rev-parse --show-toplevel)" && rm -rf src',
+                    't=$(git rev-parse --show-toplevel) && rm -rf "$t"'):
+            with self.subTest(cmd=cmd):  # never deleted as typed
+                decision, out = bash(cmd, cwd=repo, local=local, env=env)
+                self.assertIn(decision, ('deny', 'allow'))
+                if decision == 'allow':  # rewritten to the trash
+                    self.assertTrue(out['hookSpecificOutput']['updatedInput']['command'].startswith(guard.TRASH))
+        for cmd in ('git add src "$(pwd)"', 'git add "$(pwd)"', 'git add "$(git rev-parse --show-toplevel)"',
+                    'cd src && git add "$(git rev-parse --show-toplevel)"'):
+            with self.subTest(cmd=cmd):
+                decision, out = bash(cmd, cwd=repo, local=local, env=env)
+                self.assertEqual(decision, 'deny')
+                self.assertTrue(reason(out).startswith(expect_prefix('stage')), reason(out))
 
     def test_with_a_protected_folder_configured_an_unknown_folder_stays_denied(self):
         for config in (TEST_CONFIG, {'user_name': 'Alex', 'protected_dirs': ['/srv/lake']}):
             local = make_local(config=config)
-            for cmd in ('cd "$(pwd)" && rm -rf dist', 'cd "$LAKE_DIR" && rm -rf build', 'rm -rf "$LAKE_DIR/out"',
-                        'cd $REPO && rm -rf node_modules', 'cd "$(git rev-parse --show-toplevel)" && rm -rf dist'):
+            for cmd in ('cd "$LAKE_DIR" && rm -rf build', 'rm -rf "$LAKE_DIR/out"', 'cd $REPO && rm -rf node_modules'):
                 with self.subTest(cmd=cmd, config=config):
                     self.assertEqual(bash(cmd + ' && true', cwd=REPO, local=local)[0], 'deny')
+            # Round 4 (2d9898a, review AGENT-CORE-KIT-FIX-REVIEW-3 M3) resolves $(pwd) and
+            # cd "$(git rev-parse --show-toplevel)": the folder is
+            # known (REPO), so these are no longer an unknown folder; dist is a build folder there
+            for cmd in ('cd "$(pwd)" && rm -rf dist', 'cd "$(git rev-parse --show-toplevel)" && rm -rf dist'):
+                with self.subTest(cmd=cmd, config=config):
+                    self.assertEqual(bash(cmd + ' && true', cwd=REPO, local=local)[0], None)
 
     def test_add_with_a_pathspec_stages_only_that_path(self):
         repo = os.path.realpath(tempfile.mkdtemp(prefix='akit-add-'))
