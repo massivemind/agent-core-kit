@@ -103,6 +103,14 @@ class Update(Sandbox):
         self.assertIn('not on any origin branch or tag', out.stdout)
         self.assertEqual(self.git(self.kit, 'rev-parse', 'HEAD'), self.v1)
 
+    def test_a_revision_expression_is_not_taken_for_a_tag(self):
+        for ref in ('v2~1', 'v2^', 'v2@{0}'):
+            with self.subTest(ref=ref):
+                out = self.install('--update', ref, '--confirm', self.v1)
+                self.assertNotEqual(out.returncode, 0)
+                self.assertIn('is not a tag name', out.stdout)
+                self.assertEqual(self.git(self.kit, 'rev-parse', 'HEAD'), self.v1)
+
     def test_a_tag_that_moved_upstream_says_so(self):
         upstream = os.path.join(self.tmp, 'upstream')
         self.git(upstream, 'tag', '-f', 'v1', self.v2)

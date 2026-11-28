@@ -281,6 +281,25 @@ class Protected:
         """True when any protected folder is configured."""
         return bool(self.paths or self.names)
 
+    def linked(self, token):
+        """How many names the existing regular file token writes to has, when more than one and folders are protected
+        (one of the other names may be in a protected folder: common.linked_elsewhere), else 0."""
+        if not self.active() or getattr(token, 'path_uncertain', False):
+            return 0
+        for c in self._candidates(token):
+            full = self._absolute(c, literal=isinstance(token, ExpandedOperand))
+            links = common.linked_elsewhere(full) if full and not GLOB.search(full) else 0
+            if links:
+                return links
+        return 0
+
+    def write_deny(self, token):
+        """The deny for a write to token: in a protected folder, or through a hard link a protected folder may share."""
+        if self.hit(token):
+            return 'deny', MSG['lake']
+        links = self.linked(token)
+        return ('deny', MSG['hardlink'] % links) if links else None
+
     def hit(self, token, ancestor=False):
         """True when token is, or sits in, a protected folder. ancestor: a folder that holds one counts too (rm -r, mv)."""
         if (self.paths or self.name_re) and getattr(token, 'path_uncertain', False):
@@ -417,6 +436,12 @@ MSG = {
     'lake': ('This writes to a protected folder (protected_dirs in config), which is read-only unless ' + USER +
              ' says otherwise. Prove it on a scratch copy first. For additive backups, use a literal timestamp '
              'in the filename; an unknown basename cannot be verified as a safe snapshot.'),
+    'hardlink': ('This file has %d hard links, so a protected folder (protected_dirs in config) may hold the same '
+                 'file under another name, and this write would change it there too. Write a copy and move it over '
+                 'the name instead (cp FILE FILE.new, change FILE.new, mv FILE.new FILE).'),
+    'hardlink_source': ('A hard link to a file in a protected folder (protected_dirs in config) is that file under a '
+                        'new name, so a later write through the link changes the protected file. Copy it instead '
+                        '(cp without -l, or a symlink if it only needs to be read).'),
     'writer_unknown': ('This command writes files the guard cannot name (%s), so whether it writes into a protected '
                        'folder (protected_dirs in config) cannot be checked; it is denied. Name the input and the '
                        'target folder on the command line (a patch file, -C/-d <folder>, -o <file>), outside the '
@@ -429,6 +454,10 @@ MSG = {
                       'managed, project, user, plugin and kit agent folders, subfolders included, and the built-in '
                       'agents), so the model it runs on is unknown and may be gated in local/config.json '
                       '(gated_models). Say yes only if you know which model it uses.'),
+    'agent_unreadable': ('Claude Code asks you before spawning this subagent because the frontmatter of a definition '
+                         'of %r cannot be read (not UTF-8, no closing ---, or a line that is not a key: value), so the '
+                         'model it runs on is unknown and may be gated in local/config.json (gated_models). Say yes '
+                         'only if you know which model it uses, or fix the file.'),
     'supabase': ('Supabase project %s is protected%s. Schema changes go only through the repo\'s scripts/deploy. '
                  'If the repo has no scripts/deploy yet, say so and stop.'),
 }
@@ -3127,8 +3156,8 @@ def analyze(toks, depth, raw=None, mutations=None):
                 if op in ('>&', '<&') and re.fullmatch(r'(?:\d+-?|-)', source):
                     continue
                 value = operand_value(expand(source), source)
-                if redirect_writes(op, value) and PROTECTED.hit(value):
-                    return 'deny', MSG['lake']
+                if redirect_writes(op, value) and PROTECTED.write_deny(value):
+                    return PROTECTED.write_deny(value)
                 path = Protected._absolute(value, literal=not value.path_uncertain)
                 rebased = operand_value(path if path is not None else value, value)
                 rebased.path_uncertain = value.path_uncertain or path is None
@@ -3152,8 +3181,9 @@ def analyze_command(toks, depth, raw=None, mutations=None):
     toks = strip_reserved_time(toks)
     plain, redirs = split_redirects(toks)
     for op, target in redirs:
-        if redirect_writes(op, target) and PROTECTED.hit(operand_value(expand(target), target)):
-            return 'deny', MSG['lake']
+        decision = PROTECTED.write_deny(operand_value(expand(target), target)) if redirect_writes(op, target) else None
+        if decision:
+            return decision
     assigns = [t for t in plain if shell_assignment(t)]
     if assigns and len(assigns) == len(plain):
         for t in assigns:
@@ -3178,8 +3208,8 @@ def analyze_command(toks, depth, raw=None, mutations=None):
     if not toks:
         return None
     for k, t in enumerate(toks[:-1]):  # before the early returns below: export -p > file still writes the file
-        if t in REDIRECTS and PROTECTED.hit(toks[k + 1]):
-            return 'deny', MSG['lake']
+        if t in REDIRECTS and PROTECTED.write_deny(toks[k + 1]):
+            return PROTECTED.write_deny(toks[k + 1])
     if toks[0] in ('export', 'declare', 'typeset', 'local', 'readonly'):
         unknown_inputs = [unknown_expansion(t) for t in stripped]  # every argument expanded before this builtin ran
         if any(unknown_inputs[i] and not ASSIGN.match(t) for i, t in enumerate(stripped[1:], 1)):
@@ -3301,6 +3331,17 @@ def analyze_command(toks, depth, raw=None, mutations=None):
         dest, p = destination(args, 'te' if prog == 'rsync' else ('PioFclSJ' if prog == 'scp' else 't'))
         if dest and PROTECTED.hit(dest) and (prog != 'scp' or not re.match(r'^[^/]*:', dest)):
             return 'deny', MSG['lake']  # scp: only a local destination (no host: before its first slash) is written here
+        short, longs, _ = flag_parts(args, value_opts={'-t', '--target-directory', '-S', '--suffix'}, value_letters='tS')
+        if prog == 'cp' and ('l' in short or '--link' in longs) and any(PROTECTED.hit(x) for x in p if x != dest):
+            return 'deny', MSG['hardlink_source']
+        if prog == 'cp' and dest and not (short & {'l', 's'} or longs & {'--link', '--symbolic-link',
+                                                                      '--remove-destination'}):
+            written = [dest] if not os.path.isdir(resolve(dest)) else [
+                operand_value(os.path.join(dest, os.path.basename(x.rstrip('/'))), x) for x in p if x != dest]
+            for target in written:  # cp writes over an existing file in place (install and rsync replace it)
+                links = PROTECTED.linked(target)
+                if links:
+                    return 'deny', MSG['hardlink'] % links
         if any(env_hit(x) for x in p if x != dest):
             return 'deny', MSG['env']
         return None
@@ -3309,11 +3350,20 @@ def analyze_command(toks, depth, raw=None, mutations=None):
         if decision:
             return decision
     if prog in LAKE_WRITERS:
-        return ('deny', MSG['lake']) if any(PROTECTED.hit(a) for a in args if not a.startswith('-')) else None
-    if prog == 'ln':
-        p = flag_parts(args, value_opts={'-t', '--target-directory', '-S', '--suffix'}, value_letters='tS')[2]
+        if any(PROTECTED.hit(a) for a in args if not a.startswith('-')):
+            return 'deny', MSG['lake']
+        links = max([PROTECTED.linked(a) for a in args if not a.startswith('-')] or [0]) \
+            if prog in ('tee', 'truncate', 'chmod', 'chown', 'touch', 'shred') else 0
+        return ('deny', MSG['hardlink'] % links) if links else None
+    if prog in ('ln', 'link'):
+        short, longs, p = flag_parts(args, value_opts={'-t', '--target-directory', '-S', '--suffix'}, value_letters='tS')
         dest = next((args[k + 1] for k, a in enumerate(args[:-1]) if a == '-t'), p[-1] if len(p) >= 2 else None)
-        return ('deny', MSG['lake']) if dest and PROTECTED.hit(dest) else None
+        if dest and PROTECTED.hit(dest):
+            return 'deny', MSG['lake']
+        symbolic = prog == 'ln' and ('s' in short or '--symbolic' in longs)
+        if not symbolic and any(PROTECTED.hit(x) for x in p if x is not dest):
+            return 'deny', MSG['hardlink_source']  # a hard link is the protected file itself, under a new name
+        return None
     if prog in ('sed', 'perl') and any(a.startswith('-i') or (prog == 'perl' and a.startswith('-p') and 'i' in a)
                                        for a in args):
         if any(PROTECTED.hit(f) for f in inplace_files(prog, args)):
@@ -3797,8 +3847,10 @@ def writer_decision(prog, args):
         targets, opaque = download_targets(prog, plain)
     else:
         targets, opaque = archive_targets(prog, plain)
-    if any(PROTECTED.hit(t if isinstance(t, ExpandedOperand) else operand_value(t, t)) for t in targets if t):
-        return 'deny', MSG['lake']
+    for t in targets:
+        decision = PROTECTED.write_deny(t if isinstance(t, ExpandedOperand) else operand_value(t, t)) if t else None
+        if decision:
+            return decision
     if opaque:
         return 'deny', MSG['writer_unknown'] % opaque
     return None
@@ -4117,9 +4169,11 @@ def check_sql_tool(tool_input):
         values = list(sql_strings(tool_input, keys=False))
     except TooDeep:
         return 'deny', MSG['deep']
-    # each string alone, and every value joined, as the earlier check joined its four fields: a statement split over
-    # two fields is still one statement to a connector that concatenates them
-    if any(DESTRUCTIVE_SQL.search(s) for s in strings) or DESTRUCTIVE_SQL.search(' '.join(values)):
+    # each string alone, and every value joined (with a space, and without one), as the earlier check joined its four
+    # fields: a statement split over two fields, even inside a keyword, is still one statement to a connector that
+    # concatenates them
+    if (any(DESTRUCTIVE_SQL.search(s) for s in strings) or DESTRUCTIVE_SQL.search(' '.join(values))
+            or DESTRUCTIVE_SQL.search(''.join(values))):  # also split inside a keyword: DR + OP TABLE
         return 'deny', MSG['sql']
     return None
 
@@ -4266,28 +4320,105 @@ def plugin_agent_files(plugin, root, budget):
     return out
 
 
+AGENT_FILE_LIMIT = 1 << 20  # bytes of a definition read for its frontmatter; a block that does not close by then asks
+UNREADABLE_MODEL = '\x00unreadable'  # the model of a definition whose frontmatter cannot be read: unknown, so it asks
+_YAML_KEY = re.compile(r'''^(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([^\s:#"'\[\]{}&*!|>%@`-][^:#]*?|-[^\s:#][^:#]*?))'''
+                       r'''\s*:(?:[ \t]+(.*))?$''')
+_YAML_PROPS = re.compile(r'^(?:(!\S*)|&(\S+))(?:[ \t]+|$)')
+_BLOCK_SCALAR = re.compile(r'^([|>])([1-9]?[+-]?|[+-]?[1-9]?)[ \t]*(?:#.*)?$')
+
+
+def _yaml_value(value, more, anchors):
+    """A YAML scalar as YAML reads it from the text after `key:` and the indented or blank lines below it: quotes,
+    a trailing # comment, a tag, an anchor or alias, | and > block scalars, plain and quoted values over several lines.
+    UNREADABLE_MODEL for a form it does not read (an alias of no anchor, an unclosed quote)."""
+    v, anchor = (value or '').strip(), None
+    while v:
+        m = _YAML_PROPS.match(v)
+        if not m:
+            break
+        anchor = m.group(2) or anchor
+        v = v[m.end():].strip()
+    lines = [line.strip() for line in more]
+    if v.startswith('*'):
+        out = anchors.get(v[1:].split()[0] if v[1:].split() else '', UNREADABLE_MODEL)
+    elif _BLOCK_SCALAR.match(v):
+        body = list(lines)
+        while body and not body[-1]:
+            body.pop()
+        out = (' '.join(x for x in body if x) if v[0] == '>' else '\n'.join(body)).strip()
+    elif v[:1] in ('"', "'"):
+        text = ' '.join([v] + [x for x in lines if x])
+        closing = re.match(r'^"((?:[^"\\]|\\.)*)"' if v[0] == '"' else r"^'((?:[^']|'')*)'", text)
+        out = closing.group(1).replace("''", "'") if closing else UNREADABLE_MODEL
+    else:
+        out = ' '.join(x for x in [re.split(r'[ \t]#', v, maxsplit=1)[0].strip()] + lines
+                       if x and not x.startswith('#')).strip()
+    if anchor:
+        anchors[anchor] = out
+    return out
+
+
 def agent_frontmatter(path):
-    """{key: value} from a subagent file's leading --- block (a byte order mark and CRLF line ends allowed; quotes
-    and a trailing # comment dropped from a value)."""
+    """{key: value} from a subagent file's leading --- block, read the way a YAML parser reads it: a byte order mark,
+    CRLF line ends and blank lines before the block are allowed; keys may be quoted; values may be quoted, tagged
+    (!!str), anchored or an alias, | or > block scalars, or run over indented lines. 'models' lists every model line
+    (a repeated key included). When the block cannot be read (not UTF-8 text, no closing --- within AGENT_FILE_LIMIT,
+    a line that is not a key) the model is UNREADABLE_MODEL, which asks."""
     try:
-        with open(path, encoding='utf-8', errors='replace') as fh:
-            text = fh.read(16384)
+        with open(path, 'rb') as fh:
+            raw = fh.read(AGENT_FILE_LIMIT + 1)
     except OSError:
         return {}
-    lines = text.lstrip('\ufeff').split('\n')
-    if not lines or lines[0].strip() != '---':
-        return {}
-    meta = {}
-    for line in lines[1:]:
-        if line.strip() == '---':
+    text = raw[:AGENT_FILE_LIMIT].decode('utf-8', errors='replace').lstrip('﻿')
+    lines = [line[:-1] if line.endswith('\r') else line for line in text.split('\n')]
+    start = 0
+    while start < len(lines) and not lines[start].strip():
+        start += 1
+    if start >= len(lines) or lines[start].strip() != '---':
+        return {'models': [UNREADABLE_MODEL]} if '\x00' in text[:4096] else {}
+    block, closed = [], False
+    for line in lines[start + 1:]:
+        if line.rstrip() in ('---', '...'):
+            closed = True
             break
-        key, sep, value = line.partition(':')
-        if sep and key.strip() and not key.startswith((' ', '\t')):
-            value = value.strip()
-            if value[:1] not in ('"', "'"):
-                value = re.split(r'\s#', value, maxsplit=1)[0]
-            meta[key.strip().lower()] = value.strip().strip('"\'').strip()
+        block.append(line)
+    meta, anchors, models, k = {}, {}, [], 0
+    unreadable = not closed or any('�' in line or '\x00' in line for line in block)
+    while k < len(block):
+        line = block[k]
+        k += 1
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        m = _YAML_KEY.match(line) if line[:1] not in (' ', '\t') else None
+        more = []
+        while k < len(block) and (not block[k].strip() or block[k][:1] in (' ', '\t')):
+            more.append(block[k])
+            k += 1
+        if not m:
+            unreadable = True  # a line that is not `key: value` at the top of the block
+            continue
+        if m.group(1) is not None:
+            key = m.group(1)
+        elif m.group(2) is not None:
+            key = m.group(2).replace("''", "'")
+        else:
+            key = m.group(3) or ''
+        key = key.strip().lower()
+        meta[key] = _yaml_value(m.group(4), more, anchors)
+        if key == 'model':
+            models.append(meta[key])
+    if unreadable:
+        models.append(UNREADABLE_MODEL)
+    meta['models'] = models
     return meta
+
+
+def definition_models(meta):
+    """Every model a parsed definition may select: each model line, UNREADABLE_MODEL when its block was unreadable,
+    '' when it names none (Claude Code's default)."""
+    models = [str(m).lower() for m in meta.get('models', [])]
+    return models or ['']
 
 
 def agent_definitions(kind, cwd):
@@ -4295,8 +4426,7 @@ def agent_definitions(kind, cwd):
     field or its file name, in every folder Claude Code loads, subfolders included, and plugin agents for a
     plugin:name; else the built-in agent of that name. None when nothing defines it (or the scan limit stops the
     search): an unknown agent."""
-    if not kind:
-        return list(BUILTIN_AGENTS['general-purpose'])  # Claude Code's default subagent
+    kind = kind or 'general-purpose'  # Claude Code's default subagent, which a definition of that name replaces
     models, budget = [], [0]
     try:
         if ':' in kind:
@@ -4306,14 +4436,14 @@ def agent_definitions(kind, cwd):
                     continue
                 for names, path in plugin_agent_files(name, root, budget):
                     if kind in names:
-                        models.append(agent_frontmatter(path).get('model', '').lower())
+                        models += definition_models(agent_frontmatter(path))
         else:
             for folder in agent_dirs(cwd):
                 for path, subs in _md_files(folder, budget):
                     meta = agent_frontmatter(path)
                     names = {(meta.get('name') or '').lower(), os.path.splitext(os.path.basename(path))[0].lower()}
                     if kind in names:
-                        models.append(meta.get('model', '').lower())
+                        models += definition_models(meta)
     except _ScanLimit:
         return None
     if not models:  # a definition of the same name replaces the built-in agent (the kit's Explore.md does)
@@ -4354,6 +4484,9 @@ def agent_models(tool_input, cwd):
             return None
     names = []
     for m in found:
+        if m == UNREADABLE_MODEL:
+            names.append(m)
+            continue
         m = m or (os.environ.get('CLAUDE_CODE_SUBAGENT_MODEL') or '').strip().lower() or 'inherit'
         names.append(main_model() if m == 'inherit' else m)
     for name in list(names):
@@ -4376,6 +4509,8 @@ def check_agent(tool_input, cwd=None):
     models = agent_models(tool_input, cwd)
     if models is None:
         return 'ask', MSG['agent_unknown'] % kind
+    if UNREADABLE_MODEL in models:
+        return 'ask', MSG['agent_unreadable'] % (kind or 'general-purpose')
     hit = next((g for g in gated if any(g in m for m in models)), None)
     if hit is None and kind in ('advisor', 'fable-advisor'):
         hit = next((g for g in gated if g in ADVISOR_MODEL), None)

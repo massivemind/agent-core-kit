@@ -55,6 +55,9 @@ def check(data):
             return '' if common.is_config_file(path, data.get('cwd')) else deny(broken)
         if common.protected_hit(path, data.get('cwd')):
             return deny(common.PROTECTED_MSG % common.user())
+        links = common.linked_elsewhere(path, data.get('cwd'))
+        if links:
+            return deny(common.HARDLINK_MSG % links)  # one name of a file a protected folder may hold too
     except Exception as exc:
         common.log_error('budget protected_dirs', exc)
         return deny('The file-tool guard could not check this write against protected_dirs, so it is denied. See the '

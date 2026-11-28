@@ -83,6 +83,29 @@ class PatchError(ValueError):
     """The patch is not in a form Codex's apply_patch accepts."""
 
 
+class PatchTooBig(Exception):
+    """The patch cannot be read and checked before Codex's hook timeout."""
+
+
+TOO_BIG = 'This patch is too big to check within the hook time limit, so it is denied. Split it into smaller patches.'
+
+
+def clock(since, every=256):
+    """A tick() for the loops of one pre-patch check: it raises PatchTooBig once the time time_left allows from since
+    is spent, reading the clock every `every` ticks, so no loop over a huge patch runs past Codex's hook timeout."""
+    count = [0]
+
+    def tick():
+        count[0] += 1
+        if count[0] % every == 0 and time_left('pre-patch', since) <= 0:
+            raise PatchTooBig()
+    return tick
+
+
+def _no_tick():
+    pass
+
+
 def _trim(text):
     return text.strip(RUST_WS)
 
@@ -125,17 +148,19 @@ def _update_chunk(lines, first):
     return chunk, start + used
 
 
-def patch_files(patch):
+def patch_files(patch, tick=_no_tick):
     """[(op, path, hunks, source)] from an apply_patch body, read the way Codex reads it (see the grammar above);
     PatchError when Codex would refuse the patch. hunks are lists of (' '|'-'|'+', text); source is the path a Move to:
     leaves (the file is removed there), else None. Paths are exactly what Codex opens, leading spaces included."""
     lines, files, i = patch_body(patch), [], 0
     while i < len(lines):
+        tick()
         head = _trim(lines[i])
         i += 1
         if head.startswith(ADD_FILE):
             added = []
             while i < len(lines) and lines[i].startswith('+'):
+                tick()
                 added.append(('+', lines[i][1:]))
                 i += 1
             files.append(('Add', head[len(ADD_FILE):], [added], None))
@@ -148,6 +173,7 @@ def patch_files(patch):
                 i += 1
             chunks = []
             while i < len(lines):
+                tick()
                 if not _trim(lines[i]):
                     i += 1
                     continue
@@ -164,11 +190,12 @@ def patch_files(patch):
     return [(op, path, [h for h in hunks if h], source) for op, path, hunks, source in files]
 
 
-def header_like_paths(text):
+def header_like_paths(text, tick=_no_tick):
     """Every path a header-like line names, in each spelling a reader might take from it (as written, without the
     marker's one space, trimmed): checked against protected_dirs over and above what patch_files parses."""
     out = set()
     for line in str(text).split('\n'):
+        tick()
         m = HEADER_LIKE.match(line.strip())
         if not m:
             continue
@@ -227,6 +254,13 @@ def pre_patch(data):
     except BaseException as exc:  # a broken or missing budget.py must not let the patch through
         raise GuardFailed('budget.py could not be loaded: %r' % (exc,))
     since = STARTED if STARTED is not None else time.monotonic()
+    try:  # every loop below ticks the clock: a patch too big to check in time is denied before Codex kills the hook
+        return _pre_patch(data, budget, since, clock(since))
+    except PatchTooBig:
+        return deny(TOO_BIG)
+
+
+def _pre_patch(data, budget, since, tick):
     tool_input = data.get('tool_input') or {}
     if not isinstance(tool_input, dict):
         return deny(UNREADABLE_PATCH % 'tool_input is not an object')
@@ -235,32 +269,37 @@ def pre_patch(data):
     broken = common.config_error()  # a config.json that cannot be used: no patch but its repair, whatever it names
     if broken:
         try:
-            named = [p for op, path, hunks, source in patch_files(patch) for p in (path, source) if p]
+            named = [p for op, path, hunks, source in patch_files(patch, tick) for p in (path, source) if p]
         except PatchError:
             named = []
         if not named or not all(common.is_config_file(p, cwd) for p in named):
             return deny(broken)
     texts = list(_strings(tool_input))
-    suspects = set().union(*(header_like_paths(t) for t in texts)) if texts else set()
-    if any(_protected(p, cwd) for p in suspects):  # every spelling of every header-like line
-        return deny(common.PROTECTED_MSG % common.user())
+    suspects = set().union(*(header_like_paths(t, tick) for t in texts)) if texts else set()
+    for p in suspects:  # every spelling of every header-like line
+        tick()
+        if _protected(p, cwd):
+            return deny(common.PROTECTED_MSG % common.user())
     if not patch.strip(RUST_WS):
         if any(t.strip() for t in texts):
             return deny(UNREADABLE_PATCH % 'no patch text in tool_input.command')
         return ''
     try:
-        files = patch_files(patch)
+        files = patch_files(patch, tick)
     except PatchError as exc:
         return deny(UNREADABLE_PATCH % exc)
     if not files:
         return deny(UNREADABLE_PATCH % 'it names no file')
     for op, path, hunks, source in files:  # every path the patch writes, deletes or moves away from
+        tick()
         if any(p and _protected(p, cwd) for p in (path, source)):
             return deny(common.PROTECTED_MSG % common.user())
+        links = common.linked_elsewhere(path, cwd) if op != 'Delete' else 0  # Add and Update write the file in place
+        if links:
+            return deny(common.HARDLINK_MSG % links)
     for op, path, hunks, source in files:
-        if time_left('pre-patch', since) <= 0:
-            return deny('This patch is too big to check within the hook time limit, so it is denied. Split it into '
-                        'smaller patches.')
+        if time_left('pre-patch', since) <= 0:  # each file's budget check can be slow: read the clock every time
+            raise PatchTooBig()
         if op == 'Delete':
             continue
         full = os.path.join(cwd, os.path.expanduser(path))

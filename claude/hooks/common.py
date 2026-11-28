@@ -11,6 +11,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -366,6 +367,26 @@ def _fold(text):
     return text.lower() if sys.platform == 'darwin' else text  # macOS volumes ignore case
 
 
+HARDLINK_MSG = ('This file has %d hard links, so a protected folder (protected_dirs in config) may hold the same file '
+                'under another name, and this write would change it there too; it is denied. Write a copy and move it '
+                'over the name instead (cp FILE FILE.new, change FILE.new, mv FILE.new FILE): that leaves the other '
+                'names alone.')
+
+
+def linked_elsewhere(path, cwd=None):
+    """The number of names of the existing regular file at path (links followed) when it has more than one and
+    protected_dirs names any folder, else 0. A write through one name of a hard-linked file changes every name, and the
+    other names cannot be found without searching the disk, so such a write is refused while folders are protected."""
+    if not any(os.path.expandvars(str(d).strip()).rstrip('/') not in ('', '~', '/')
+               for d in config().get('protected_dirs') or []):
+        return 0
+    try:
+        info = os.stat(os.path.abspath(os.path.join(cwd or os.getcwd(), os.path.expanduser(str(path)))))
+    except (OSError, ValueError):
+        return 0
+    return info.st_nlink if stat.S_ISREG(info.st_mode) and info.st_nlink > 1 else 0
+
+
 def protected_hit(path, cwd=None, ancestor=False, literal=False):
     """True when a file tool or patch path is, or sits in, a folder from config protected_dirs. The path is checked as
     written (made absolute against cwd) and canonically (symlinks resolved), so a link into a protected folder counts.
@@ -427,7 +448,7 @@ def read(path):
 REDACTED = '[REDACTED]'
 # Match the complete literal after a credential name, including dots and quoted whitespace.
 NAMED_SECRET = re.compile(
-    r"""(?P<prefix>\b(?P<name>(?:[\w.-]{1,64}[_-]|[a-zA-Z]{1,32}(?=[A-Z])|(?i:api|access|refresh|client|private|db))?(?i:token|secret|password|passwd|passphrase|pwd|auth|credentials?|key))\b["']?[ \t]*[:=][ \t\r\n]*)"""
+    r"""(?P<prefix>\b(?P<name>(?:[\w.-]{1,64}[_-]|_?[a-zA-Z]{1,32}(?=[A-Z])|_|(?i:api|access|refresh|client|private|db))?(?i:token|secret|password|passwd|passphrase|pwd|auth|credentials?|key))\b["']?[ \t]*[:=][ \t\r\n]*)"""
     r"""(?:(?P<ticks>`{1,16})(?P<code>[\s\S]*?)(?:(?<!`)(?P=ticks)(?!`)|$)|"(?P<double>(?:\\.|[^"\\])*)(?:"|$)|'(?P<single>(?:\\.|[^'\\])*)(?:'|$)|(?P<bare>(?:\\[\s\S]|[^\s`\\]|\\$)+))""")
 # Standalone credential shapes which need no assignment name.
 SECRET_PATTERNS = [
@@ -440,7 +461,8 @@ SECRET_PATTERNS = [
     (re.compile(r'(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])'), REDACTED),
     (re.compile(r'(?<![A-Za-z0-9])xox[a-zA-Z]-[A-Za-z0-9-]{10,}'), REDACTED),
     (re.compile(r'\bbearer\s+[A-Za-z0-9._~+/=-]{20,}', re.I), 'Bearer ' + REDACTED),
-    (re.compile(r'(?<=://)[^/\s:@]+:[^/\s@]+(?=@)'), REDACTED),
+    (re.compile(r'(?<=://)[^/\s:@]*:[^/\s@]+(?=@)'), REDACTED),
+    (re.compile(r'(?<=://)(?=[^/\s:@]*\d)(?=[^/\s:@]*[A-Za-z])[^/\s:@]{16,}(?=@)'), REDACTED),
     # token shapes by their documented prefixes: a JWT (header.payload.signature), Stripe secret, restricted and
     # webhook keys, GitLab tokens, npm tokens, Google API keys, OAuth access tokens and client secrets, Telegram bot
     # tokens, Slack app tokens
@@ -464,7 +486,15 @@ _VALUE = r"""("[^"\n]*"|'[^'\n]*'|[^\s"'`;|&<>]+)"""
 SECRET_ARGS = [
     # a credential flag and its value after a space: --password X, --api-key X, --token X, --client-secret X
     re.compile(r'(?<![\w-])(--(?:[A-Za-z0-9]+[-_])*(?i:password|passwd|passphrase|pwd|pass|token|secret|api[-_]?key|'
-               r'auth|credentials?)\s+)(?!-)' + _VALUE),
+               r'(?:secret|private|access)[-_]?key|auth|credentials?)\s+)(?!-)' + _VALUE),
+    # registry logins: docker login -p <password> (podman, nerdctl, buildah, skopeo, helm registry, oras)
+    re.compile(r'(\b(?:docker|podman|nerdctl|buildah|skopeo|helm|oras)\b[^\n;|&]*?\blogin\b[^\n;|&]*?\s-p\s*)(?!-)'
+               + _VALUE),
+    # archive passwords: zip/unzip/zipcloak -P <password>, 7z -p<password>
+    re.compile(r'(\b(?:zip|unzip|zipcloak)\b[^\n;|&]*?\s-P\s*)(?!-)' + _VALUE),
+    re.compile(r'(\b7z[a-z]?\b[^\n;|&]*?\s-p)(?=\S)' + _VALUE),
+    # a Cookie header's name=value pairs
+    re.compile(r'''(?i)(\b(?:set-)?cookie["']?\s*:\s*)([^"'\n]*=[^"'\n]+)'''),
     # MySQL and MariaDB clients: -p<password>, attached
     re.compile(r'(\b(?:mysql[\w-]*|mariadb[\w-]*)\b[^\n;|&]*?\s-p)(?=\S)' + _VALUE),
     # sshpass -p <password>; openssl -passin/-passout pass:<password>
@@ -478,6 +508,12 @@ SECRET_ARGS = [
 # Basic credentials anywhere: base64 of user:password
 BASIC_TOKEN = re.compile(r'(?i)(\bbasic\s+)([A-Za-z0-9+/]{8,}={0,2})(?![A-Za-z0-9+/=])')
 NOT_SECRET_VALUES = ('true', 'false', 'null', 'none', 'yes', 'no', 'required', 'optional')
+
+
+def _secret_like(value):
+    """A value after a bare auth: or key: that reads as a credential, not a word: a digit, a capital after the first
+    letter, a symbol, or 16 characters or more."""
+    return bool(re.search(r'\d|[^A-Za-z]', value) or re.search(r'[A-Z]', value[1:]) or len(value) >= 16)
 
 
 def redact(text):
@@ -500,6 +536,8 @@ def redact(text):
                 return match[0]
             if name.endswith('pwd') and value[:1] in ('/', '~', '$', '.'):
                 return match[0]  # PWD=/some/folder is the working folder
+            if name in ('auth', 'key') and '=' not in match['prefix'] and not _secret_like(value.rstrip('.,;:)')):
+                return match[0]  # prose: "fix auth: token refresh", "the primary key: id"
         total += 1
         start, end = match.span(group)
         return match[0][:start - match.start()] + REDACTED + match[0][end - match.start():]

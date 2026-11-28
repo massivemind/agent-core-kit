@@ -29,7 +29,8 @@ NOTE = TEST_CONFIG['protected_supabase'][REF]
 # keys that cannot be triggered by a bare command: they have tests of their own
 ELSEWHERE = {'review_wait': 'test_merge_gate', 'review_block': 'test_merge_gate', 'review_unread': 'test_merge_gate',
              'lane': 'test_lane', 'gated': 'GatedModels below', 'agent_unknown': 'test_agent_resolver',
-             'branch_unknown': 'test_guard_bypass'}
+             'branch_unknown': 'test_guard_bypass', 'agent_unreadable': 'test_review2_lows',
+             'hardlink': 'test_review2_lows'}  # a hard-linked file needs a real file on disk
 REPO = '/work/project'  # a working folder that does not exist: relative paths are neither temp nor inside a repo
 
 

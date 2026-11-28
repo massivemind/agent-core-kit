@@ -241,5 +241,7 @@ lake|wget -P lake-data https://example.invalid/x
 lake|tar -xzf a.tgz -C lake-data
 lake|unzip a.zip -d lake-data
 lake|scp host:x lake-data/
+hardlink_source|ln lake-data/p.txt other/h.txt
+hardlink_source|cp -l lake-data/p.txt other/
 writer_unknown|git diff | git apply
 writer_unknown|curl -s https://example.invalid/x | patch -p1

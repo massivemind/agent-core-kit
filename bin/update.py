@@ -60,6 +60,14 @@ def commit_of(ref):
     return git('rev-parse', '--verify', '--quiet', ref + '^{commit}', check=False).stdout.strip()
 
 
+def tag_commit(full_ref):
+    """The commit of exactly the ref full_ref (refs/tags/v1), or ''. rev-parse alone would also read revision syntax
+    (v1~1, v1^2, v1@{1}) as a ref and answer with another commit."""
+    if git('show-ref', '--verify', '--quiet', full_ref, check=False).returncode != 0:
+        return ''
+    return commit_of(full_ref)
+
+
 def on_origin(commit):
     """True when a fetched origin branch or tag contains commit."""
     out = git('for-each-ref', '--count=1', '--contains', commit, '--format=%(refname)', 'refs/remotes/origin',
@@ -72,8 +80,12 @@ def resolve(ref):
     else that can move, is refused. Call fetch() first."""
     if not ref or ref.startswith('-'):
         raise RuntimeError('name a release tag or a full 40-character commit id')
-    remote_tag = commit_of(REMOTE_TAGS + ref) if not FULL_SHA.match(ref) else ''
-    local_tag = commit_of('refs/tags/' + ref) if not FULL_SHA.match(ref) else ''
+    if not FULL_SHA.match(ref) and (re.search(r'[~^:?*\[\\\s]|@\{|\.\.', ref) or git(
+            'check-ref-format', 'refs/tags/' + ref, check=False).returncode != 0):
+        raise RuntimeError('%s is not a tag name: a revision expression (~, ^, @{...}) names another commit than the tag; '
+                           'name the release tag itself or its full 40-character commit id' % ref)
+    remote_tag = tag_commit(REMOTE_TAGS + ref) if not FULL_SHA.match(ref) else ''
+    local_tag = tag_commit('refs/tags/' + ref) if not FULL_SHA.match(ref) else ''
     is_branch = any(git('show-ref', '--verify', '--quiet', prefix + ref, check=False).returncode == 0
                     for prefix in ('refs/heads/', 'refs/remotes/origin/'))
     if is_branch and not remote_tag:
