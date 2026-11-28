@@ -174,5 +174,28 @@ class ShellWriterForms(unittest.TestCase):
                 self.assertEqual(self.decide(command, self.open)[0], None)
 
 
+class PerlSwitchValues(unittest.TestCase):
+    """perl takes the value of -I, -M and -m (like -e and -E) from the next word when none is attached, and reads the
+    switches after it (review AGENT-CORE-KIT-FIX-REVIEW-4, second MEDIUM). Measured on perl 5.40 in a scratch copy:
+    each INTO row changed the file, each ELSEWHERE row left lake-data alone."""
+    setUp, decide = ShellWriterForms.setUp, ShellWriterForms.decide
+    INTO = ["perl -I lib -pi -e 's/one/two/' lake-data/p.txt", "perl -M strict -pi -e 's/one/two/' lake-data/p.txt",
+            "perl -m strict -pi -e 's/one/two/' lake-data/p.txt", "perl -I lib -I lib2 -i -pe 's/one/two/' lake-data/p.txt",
+            "perl -w -I lib -i -p -e 's/one/two/' lake-data/p.txt",
+            "perl -M strict -M warnings -i.bak -pe 's/one/two/' lake-data/p.txt"]
+    ELSEWHERE = ["perl -I lib -pi -e 's/one/two/' plain/f.txt", "perl -M strict -pe 's/one/two/' lake-data/p.txt",
+                 "perl -I -i -pe 's/one/two/' lake-data/p.txt"]  # the last: -I takes -i as its folder
+
+    def test_a_switch_value_in_its_own_word_does_not_hide_in_place(self):
+        for command in self.INTO:
+            with self.subTest(command=command):
+                decision, why = self.decide(command)
+                self.assertEqual(decision, 'deny')
+                self.assertIn('protected folder', why)
+        for command in self.ELSEWHERE:
+            with self.subTest(command=command):
+                self.assertEqual(self.decide(command), (None, ''))
+
+
 if __name__ == '__main__':
     unittest.main()

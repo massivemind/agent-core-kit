@@ -4175,7 +4175,9 @@ SED_NAMES = ('sed', 'gsed')  # GNU sed under its own name and as Homebrew's gsed
 def in_place(prog, args):
     """True when sed or perl edits its files in place, in every spelling: sed -i[SUFFIX], a short-flag cluster that
     reaches i (-Ei, -ni, -si), --in-place[=SUFFIX] or any prefix of it; perl -i[EXT] alone or inside a cluster of
-    switches (-pi, -0pi, -ni, -l0pi), before the program's own arguments."""
+    switches (-pi, -0pi, -ni, -l0pi), before the program's own arguments. perl takes the value of -e, -E, -I, -M and -m
+    from the next word when none is attached (measured on perl 5.40: -C, -d, -D, -F, -l, -V, -x and -0 never do), so
+    that word is skipped and the switches after it are read."""
     if prog in SED_NAMES:
         return sed_arguments(args)[2]
     k = 0
@@ -4189,10 +4191,10 @@ def in_place(prog, args):
             n += 1
             if ch == 'i':
                 return True
-            if ch in 'eE':
-                k += n == len(a)  # the program text is the next word
+            if ch in 'eEIMm':
+                k += n == len(a)  # the program text, folder or module is the next word when none is attached
                 break
-            if ch in 'IMmFxdDCV':
+            if ch in 'FxdDCV':
                 break  # the rest of the word is this switch's value
             if ch == '0' and a[n:n + 1] in ('x', 'X'):
                 n += 1
