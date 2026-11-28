@@ -117,6 +117,7 @@ DB_WRITE = re.compile(r'\b(insert|update|delete|replace|drop|alter|create|vacuum
                       r'(^|\s)\.(restore|import|recover)\b|\bpragma\s+\w+\s*=', re.I)
 DB_DUMP_TO = re.compile(r'(?:^|\s)\.(?:backup|save|clone)\s+(?:\w+\s+)?[\'"]?([^\s\'"]+)', re.I)
 ASSIGN = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
+APPEND = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*\+=')  # NAME+=value: bash appends, wherever it reads NAME=value
 STRICT_REF = re.compile(r'\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})')
 VAR_REF = re.compile(r'\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?')
 HEREDOC = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
@@ -787,7 +788,12 @@ def shell_keyword(word, choices=KEYWORDS):
 
 
 def shell_assignment(word):
-    return ASSIGN.match(word) and getattr(word, 'assignment', None) is True
+    return (ASSIGN.match(word) or APPEND.match(word)) and getattr(word, 'assignment', None) is True
+
+
+def assignment_name(word):
+    """The variable an assignment word NAME=value or NAME+=value sets."""
+    return word.split('=', 1)[0].rstrip('+')
 
 
 def tokens_of(text):
@@ -850,7 +856,7 @@ def note_quoting(text, tokens, record_marks=True):
                 i += 1
             i += 1
         else:
-            if c == '=' and not cur[4] and ASSIGN.match(cur[0] + '='):
+            if c == '=' and not cur[4] and (ASSIGN.match(cur[0] + '=') or APPEND.match(cur[0] + '=')):
                 cur[5] = True
             if c in '$`':
                 cur[1] = cur[2] = True
@@ -2101,6 +2107,9 @@ def prefix_env(toks):
     strip_prefix(toks, assignments=assignments)
     for t in assignments:
         k, v = expand(t).split('=', 1)
+        if k.endswith('+'):  # NAME+=value appends to a value the guard does not follow
+            env[k[:-1]] = '$' + k[:-1]
+            continue
         env[k] = '$' + k if k.startswith('GIT_CONFIG') and unknown_expansion(t) else v
     prefix = toks[:len(toks) - len(strip_prefix(toks))]
     for k, token in enumerate(prefix):
@@ -3330,6 +3339,9 @@ def builtin_assignments(toks):
                         names += [arg[n + 2:]] if arg[n + 2:] else args[k + 1:k + 2]
                     break
         names = names or ['REPLY']
+    elif prog in ('mapfile', 'readarray'):
+        _, _, names = flag_parts(args, value_opts={'-d', '-n', '-O', '-s', '-u', '-C', '-c'}, value_letters='dnOsuCc')
+        names = names[-1:] or ['MAPFILE']
     elif prog == 'unset':
         short, _, names = flag_parts(args)
         if 'f' in short and 'v' not in short:
@@ -3347,6 +3359,17 @@ def builtin_assignments(toks):
 def invalidate_variable(name):
     STATE['vars'].pop(name, None)
     STATE['unknown'].add(name)  # absence must not make unknown git config look like an unset/default value
+
+
+def forget_variables():
+    """A command that can set any variable (. or source of a file, from /dev/stdin too; eval of text the guard cannot
+    read): every value the guard knew, HOME and TMPDIR from the hook's own environment included, is unknown from here,
+    and so is every later one (the file can make a name readonly or a reference); a function it defines, or a PATH it
+    changes, can stand in for mktemp, pwd or git."""
+    STATE['unknown'].update(STATE['vars'])
+    STATE['vars'].clear()
+    STATE['restricted'].add('*')
+    STATE['functions_defined'] = True
 
 
 
@@ -3429,6 +3452,9 @@ def analyze_command(toks, depth, raw=None, mutations=None):
     if assigns and len(assigns) == len(plain):
         for t in assigns:
             k, v = expand(t).split('=', 1)
+            if k.endswith('+'):  # NAME+=value: the guard does not follow the appended value
+                invalidate_variable(k[:-1])
+                continue
             computed = placed_substitution(t) if STATE['sep'] == '&&' else None
             if computed:  # the && after it runs only when the substitution succeeded
                 set_variable(k, computed, False)
@@ -3458,7 +3484,7 @@ def analyze_command(toks, depth, raw=None, mutations=None):
             return PROTECTED.write_deny(toks[k + 1])
     if toks[0] in ('export', 'declare', 'typeset', 'local', 'readonly'):
         unknown_inputs = [unknown_expansion(t) for t in stripped]  # every argument expanded before this builtin ran
-        if any(unknown_inputs[i] and not ASSIGN.match(t) for i, t in enumerate(stripped[1:], 1)):
+        if any(unknown_inputs[i] and not (ASSIGN.match(t) or APPEND.match(t)) for i, t in enumerate(stripped[1:], 1)):
             return 'deny', MSG['deep']  # an opaque selector can become any variable name or NAME=value assignment
         short, longs, named = flag_parts(toks[1:])
         safe_flags = {'export': {'n'}, 'readonly': set(), 'declare': {'r', 'x'}, 'typeset': {'r', 'x'}}
@@ -3469,14 +3495,16 @@ def analyze_command(toks, depth, raw=None, mutations=None):
             STATE['vars'].clear()
             STATE['restricted'].add('*')  # unsupported attributes/selection can invalidate scalar assignment assumptions
         for i, t in enumerate(toks[1:], 1):
-            if ASSIGN.match(t):
+            if APPEND.match(t):
+                invalidate_variable(assignment_name(t))  # export NAME+=value: an appended value is not followed
+            elif ASSIGN.match(t):
                 k, v = t.split('=', 1)
                 set_variable(k, v, unknown_inputs[i])  # the argument has already undergone its one shell expansion
         if toks[0] == 'export' and 'n' in short and any(n.split('=', 1)[0] == 'HOME' for n in named):
             invalidate_variable('HOME')  # a child shell may no longer inherit the tool's HOME
         if 'f' not in short and (toks[0] == 'readonly' or (toks[0] != 'export' and 'r' in short)):
-            STATE['restricted'].update(n.split('=', 1)[0] for n in named
-                                       if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*(?:=.*)?', n))
+            STATE['restricted'].update(assignment_name(n) for n in named
+                                       if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*(?:\+?=.*)?', n, re.S))
         return None
     if toks[0] in ('cd', 'pushd'):
         change_dir(toks[1:])
@@ -3488,7 +3516,12 @@ def analyze_command(toks, depth, raw=None, mutations=None):
     if prog in SHELLS:
         return nested(shell_decision, args, depth)
     if prog == 'eval':
-        return nested(check_script, ' '.join(args), depth + 1, mutations)
+        decision = nested(check_script, ' '.join(args), depth + 1, mutations)
+        if not decision and any(unknown_expansion(t) for t in stripped[1:]):
+            forget_variables()  # text the guard could not read ran in this shell
+        return decision
+    if prog in ('.', 'source'):
+        forget_variables()  # the file runs in this shell: it can set any variable
     if prog == 'xargs':
         k, files = 0, []
         while k < len(args) and args[k].startswith('-'):
@@ -4595,7 +4628,8 @@ def check_tokens(tokens, depth, deferred=False, mutations=None):
     stack, pipe, scopes = [], [], ['function'] if deferred else []
     control = KEYWORDS | {'for', 'select', 'case', 'fi', 'done', 'esac'}
     uncertain_scope = any((t in control and getattr(t, 'quoted', None) is None)
-                          or (ASSIGN.match(t) and getattr(t, 'assignment', None) is None) for t in tokens)
+                          or ((ASSIGN.match(t) or APPEND.match(t)) and getattr(t, 'assignment', None) is None)
+                          for t in tokens)
     if uncertain_scope:
         return 'deny', MSG['deep']
     cond_cd = False  # a cd that ran only if an earlier command succeeded or failed, still inside its && chain
@@ -4688,7 +4722,8 @@ def check_tokens(tokens, depth, deferred=False, mutations=None):
                     assigned = head[1:]
                 elif not all(shell_assignment(t) for t in assigned):
                     assigned = []  # command-prefix variables do not persist in the shell
-                names = {t.split('=', 1)[0] for t in assigned if ASSIGN.match(t)} | builtin_assignments(cmd) | loop_names
+                names = {assignment_name(t) for t in assigned if ASSIGN.match(t) or APPEND.match(t)} | builtin_assignments(
+                    cmd) | loop_names
                 old_vars, old_cwd = dict(STATE['vars']), STATE['cwd']
                 old_restricted = set(STATE['restricted'])
                 old_unknown = set(STATE['unknown'])

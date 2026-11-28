@@ -93,5 +93,92 @@ class UnresolvedTargets(unittest.TestCase):
         self.assertEqual(self.decide('TMPDIR=/elsewhere; d=$(mktemp -d) && touch "$d/a"')[0], 'deny')
 
 
+# Ways a command changes a variable that the guard cannot follow (review AGENT-CORE-KIT-FIX-REVIEW-4, fourth MEDIUM):
+# from that point the variable is unresolved, never its earlier value. V stands for the variable.
+SETTERS = {
+    '. file': '. ./setenv.sh', 'source file': 'source ./setenv.sh', 'set -a; . file': 'set -a; . ./setenv.sh',
+    'command .': 'command . ./setenv.sh', 'builtin source': 'builtin source ./setenv.sh',
+    'source /dev/stdin': 'source /dev/stdin <<< V=lake-data', '+=': 'V+=/../lake-data',
+    'export +=': 'export V+=/../lake-data', 'declare +=': 'declare V+=/../lake-data',
+    'mapfile': 'mapfile -t V < plain/list', 'readarray': 'readarray -t V < plain/list',
+    'mapfile -d': 'mapfile -d "" -t V < plain/list', 'eval of a substitution': 'eval "$(cat plain/dotenv)"',
+    'eval of a variable': 'eval "$CODE"',
+}
+
+
+class SettersTheGuardCannotFollow(unittest.TestCase):
+    decide = UnresolvedTargets.decide
+
+    def setUp(self):
+        UnresolvedTargets.setUp(self)
+        lake = os.path.join(self.work, 'lake-data')
+        with open(os.path.join(self.work, 'setenv.sh'), 'w') as fh:
+            fh.write('TMPDIR=%s\nHOME=%s\nd=%s\n' % (lake, lake, lake))
+        with open(os.path.join(self.work, 'plain', 'dotenv'), 'w') as fh:
+            fh.write('TMPDIR=%s\n' % lake)
+        with open(os.path.join(self.work, 'plain', 'list'), 'w') as fh:
+            fh.write(lake + '\n')
+
+    def unplaced(self, command, env=None):
+        with self.subTest(command=command):
+            decision, why = self.decide(command, env)
+            self.assertEqual(decision, 'deny')
+            self.assertNotIn(LAKE, why)
+            self.assertIn('cannot tell where', why)
+
+    def test_tmpdir_changed_by_the_command_is_unresolved(self):
+        for setter in SETTERS.values():
+            self.unplaced('%s; mkdir -p "$TMPDIR/x"' % setter.replace('V', 'TMPDIR'))
+            self.unplaced('%s && touch "$TMPDIR/x"' % setter.replace('V', 'TMPDIR'))
+
+    def test_home_changed_by_the_command_is_unresolved(self):
+        for setter in SETTERS.values():
+            self.unplaced('%s; mkdir -p "$HOME/x"' % setter.replace('V', 'HOME'), {'HOME': self.temp})
+
+    def test_a_mktemp_variable_changed_by_the_command_is_unresolved(self):
+        for setter in SETTERS.values():
+            if setter.startswith('set -a'):
+                continue  # its ; ends the && chain, which already forgets d
+            self.unplaced('d=$(mktemp -d) && %s && touch "$d/n"' % setter.replace('V', 'd'))
+
+    def test_a_program_a_sourced_file_can_define_is_not_computed(self):
+        # the file can define mktemp, git or pwd as a function, or change PATH
+        for command in ('. ./setenv.sh && cd "$(mktemp -d)" && touch x', 'source ./setenv.sh; mkdir -p "$(pwd)/x"',
+                        'eval "$CODE"; cd "$(git rev-parse --show-toplevel)" && touch x'):
+            self.unplaced(command)
+
+    def test_a_recursive_delete_in_such_a_tmpdir_is_not_a_temp_delete(self):
+        for setter in SETTERS.values():
+            command = '%s; rm -rf "$TMPDIR/sub"' % setter.replace('V', 'TMPDIR')
+            with self.subTest(command=command):
+                decision, out = bash(command, cwd=self.work, local=self.local, env={'TMPDIR': self.temp})
+                self.assertIn(decision, ('deny', 'allow'))
+                if decision == 'allow':  # rewritten to the trash, never run as typed
+                    self.assertIn('trash.py', out['hookSpecificOutput']['updatedInput']['command'])
+
+    def test_an_append_in_front_of_a_command_is_an_assignment(self):
+        # bash reads NAME+=value wherever it reads NAME=value; in front of a command it hid the command itself
+        for command in ('X+=1 touch lake-data/x', 'X+=1 rm -rf lake-data', 'env X+=1 touch lake-data/x',
+                        'TMPDIR+=/x touch lake-data/x'):
+            with self.subTest(command=command):
+                decision, why = self.decide(command)
+                self.assertEqual(decision, 'deny')
+                self.assertIn(LAKE, why)
+        self.assertEqual(self.decide('X+=1 touch plain/x'), (None, ''))
+        # the command sees the appended value, which the guard does not follow (measured: GNU tar extracts into lake-data)
+        self.assertEqual(self.decide("TAR_OPTIONS+=' -C lake-data' tar -xf plain/a.tar")[0], 'deny')
+
+    def test_a_readonly_append_keeps_the_variable_unresolved(self):
+        self.unplaced('readonly TMPDIR+=/../lake-data; TMPDIR=%s; mkdir -p "$TMPDIR/x"' % self.temp)
+
+    def test_setters_the_guard_follows_still_resolve(self):
+        for command in ('true; mkdir -p "$TMPDIR/x"', 'TMPDIR=%s/plain; mkdir -p "$TMPDIR/x"' % self.work,
+                        'cat plain/list; mkdir -p "$TMPDIR/x"', 'd=$(mktemp -d) && echo hi && touch "$d/n"'):
+            with self.subTest(command=command):
+                self.assertEqual(self.decide(command), (None, ''))
+        decision, why = self.decide('mapfile -t TMPDIR < plain/list; TMPDIR=%s/lake-data; mkdir -p "$TMPDIR/x"' % self.work)
+        self.assertEqual((decision, LAKE in why), ('deny', True))  # a literal assignment after it is known again
+
+
 if __name__ == '__main__':
     unittest.main()
