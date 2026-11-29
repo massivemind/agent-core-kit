@@ -1231,12 +1231,16 @@ def redirects_last(cmd):
     return words + redirs if redirs else list(cmd)
 
 
-def split_redirects(args):
-    """(operands, [(operator, target)]) with redirections such as < file, <<EOF markers and <<< string taken out."""
+def split_redirects(args, source_only=False):
+    """(operands, [(operator, target)]) with redirections such as < file, <<EOF markers and <<< string taken out. With
+    source_only, of already expanded words, only a redirection the command line itself wrote is taken out: a word whose
+    value only looks like an operator ($X holding <) is an operand, as bash reads it (it finds redirections before it
+    expands anything)."""
     operators = REDIRECT_OPERATORS
 
     def syntax(word):
-        return getattr(getattr(word, 'source_operand', word), 'quoted', False) is not True
+        source = getattr(word, 'source_operand', word)
+        return getattr(source, 'quoted', False) is not True and (not source_only or str(source) == str(word))
 
     def operator(word):
         return word in operators and syntax(word)
@@ -3697,7 +3701,7 @@ def analyze_command(toks, depth, raw=None, mutations=None):
             return lake_deny(got)
         return move_decision(dest, sources, depth)
     if prog in ('cp', 'rsync', 'ditto', 'install', 'scp', 'ln', 'link'):
-        args = split_redirects(args)[0]  # a redirection is no operand, wherever it stands: never the destination
+        args = split_redirects(args, source_only=True)[0]  # a redirection is no operand, wherever it stands
     if prog in ('cp', 'rsync', 'ditto', 'install', 'scp'):
         dest, p = destination(args, {'rsync': 'BeT@fM', 'scp': 'PioFclSJ', 'install': 'gmoSt'}.get(prog, 't'))
         got = PROTECTED.hit(dest) if dest and (prog != 'scp' or not re.match(r'^[^/]*:', dest)) else False

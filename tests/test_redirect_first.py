@@ -160,6 +160,21 @@ class RedirectFirst(unittest.TestCase):
                     self.assertEqual(decision, 'deny')
                     self.assertIn('protected folder', reason(out))
 
+    def test_a_value_that_only_looks_like_an_operator_is_an_operand_of_cp_rsync_scp_or_ln(self):
+        # review 6, a regression of round 6: the operand reader took a variable holding < for a redirection, and the
+        # destination behind it with it; only a redirection written in the command line is taken out
+        name = 'redirect_operand_values.txt'
+        rows = glued_rows('deny', name)
+        self.assertGreaterEqual(len(rows), 12)
+        for written in rows:
+            with self.subTest(cmd=written):
+                decision, out = bash(written, cwd=WORK)
+                self.assertEqual(decision, 'deny')
+                self.assertIn('protected folder', reason(out))
+        for written in glued_rows('allow', name):
+            with self.subTest(cmd=written):
+                self.assertEqual(bash(written, cwd=WORK)[0], None)
+
     def test_the_redirection_targets_are_still_judged(self):
         local = make_local({'protected_dirs': ['lake-data']})
         self.addCleanup(shutil.rmtree, local, True)

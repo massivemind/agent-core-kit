@@ -1,0 +1,23 @@
+# cp, rsync, ditto, install, scp, ln and link take out of their operands only a redirection written in the command
+# line; a word whose value only looks like an operator (a variable holding <) is an operand, as bash reads it (review
+# AGENT-CORE-KIT-FIX-REVIEW-6, the LOW on round 6's operand change). One row per line as <kind>|<command>.
+#   deny   the destination is in the protected folder
+#   allow  it is not
+deny|X='<'; cp a.csv $X lake-data/
+deny|X='<' && cp a.csv $X lake-data/
+deny|X='<<<'; cp a.csv $X lake-data/
+deny|X='<'; rsync -a src/ $X lake-data/
+deny|X='<'; ln -s ~/x $X lake-data/
+deny|X='<'; install -m 644 a.csv $X lake-data/
+deny|X='<'; scp host:x $X lake-data/
+deny|X='<'; ditto src $X lake-data
+deny|X='<'; cp a.csv b.csv $X lake-data/
+deny|X='<&'; cp a.csv $X lake-data/
+deny|X='<'; export X; cp a.csv $X lake-data/
+deny|X='<'; cp a.csv ${X} lake-data/
+deny|X='<'; cp a.csv "$X" lake-data/
+deny|X='<'; mv a.csv $X lake-data/
+deny|cp a.csv '<' lake-data/
+deny|cp a.csv 2>/dev/null lake-data/
+allow|X='<'; cp a.csv lake-data/ $X b
+allow|cp a.csv b.csv <lake-data/x
