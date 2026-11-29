@@ -4827,7 +4827,7 @@ def scan_moves(norm, depth=0):
     for inner in substitutions(norm) + heredoc_substitutions(norm):
         text = normalize(inner)
         for cmd in simple_commands(tokens_of(text)):
-            cmd = strip_prefix(redirects_last(cmd))
+            cmd = strip_prefix(cmd)
             head = git_head(cmd[1:]) if cmd and os.path.basename(cmd[0]) == 'git' else None
             if head:
                 note_move(head[1], head[2], head[3], head[0])
