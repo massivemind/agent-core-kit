@@ -175,6 +175,15 @@ class RedirectFirst(unittest.TestCase):
             with self.subTest(cmd=written):
                 self.assertEqual(bash(written, cwd=WORK)[0], None)
 
+    def test_a_quoted_operator_is_a_word_and_is_not_moved(self):
+        # review 6's surviving mutant: a quoted < is a file name, so it stays where it stands; moved behind the words
+        # with the word after it, it would make the protected source the destination
+        for written in ("cp '<' lake-data/p.txt out/", 'cp "<" lake-data/p.txt out/', 'cp \\< lake-data/p.txt out/',
+                        "rsync -a '<' lake-data/ out/", "ln -s '<' lake-data/p.txt out/",
+                        "install '<' lake-data/p.txt out/"):
+            with self.subTest(cmd=written):
+                self.assertEqual(bash(written, cwd=WORK)[0], None)
+
     def test_the_redirection_targets_are_still_judged(self):
         local = make_local({'protected_dirs': ['lake-data']})
         self.addCleanup(shutil.rmtree, local, True)
