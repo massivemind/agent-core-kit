@@ -1,0 +1,24 @@
+# bash's named descriptor in front of a redirection ({name}>, review AGENT-CORE-KIT-FIX-REVIEW-6, its second MEDIUM):
+# the redirection opens a new descriptor and stores its number in name. One row per line as <kind>|<text>; a named form
+# must be judged exactly as its numbered twin, the same text with 3 for the {name}.
+#   front   in front of the command word, which goes in at %s
+#   behind  behind the command's words
+#   write   a named-descriptor write into the protected folder: denied as a protected write
+#   allow   not denied
+front|{fd}>/dev/null %s
+front|{fd}>&- %s
+front|{in}</dev/null %s
+front|{fd}>>/dev/null %s
+front|{fd}<>/dev/null %s
+front|{fd}<<<x %s
+front|{a[1]}>/dev/null %s
+front|true;{fd}>/dev/null %s
+behind|%s {fd}>/dev/null
+behind|%s {fd}<&0
+write|{fd}>lake-data/x echo hi
+write|exec {fd}>lake-data/x
+write|echo hi {fd}>>lake-data/x
+allow|{fd}>out.log git status
+allow|exec {fd}>/dev/null
+allow|git status {fd}>/dev/null
+allow|{in}<lake-data/notes.md cat

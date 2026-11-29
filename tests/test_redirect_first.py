@@ -4,6 +4,7 @@ MEDIUM by reach; ops D-2537): bash takes a redirection out of the word list wher
 redirection targets are still judged by the redirect rules. Nothing here runs a command: each one only goes through
 guard.py."""
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -45,10 +46,11 @@ def reason(out):
     return out['hookSpecificOutput'].get('permissionDecisionReason', '') if out else ''
 
 
-def glued_rows(kind):
-    """The rows of one kind in fixtures/redirect_glued.txt (a redirection glued to a control operator)."""
+def glued_rows(kind, name='redirect_glued.txt'):
+    """The rows of one kind in a fixture file of <kind>|<text> rows (redirect_glued.txt by default: a redirection
+    glued to a control operator)."""
     rows = []
-    with open(os.path.join(FIXTURES, 'redirect_glued.txt'), encoding='utf-8') as fh:
+    with open(os.path.join(FIXTURES, name), encoding='utf-8') as fh:
         for line in fh:
             line = line.rstrip('\n')
             if line.strip() and not line.startswith('#') and line.split('|', 1)[0] == kind:
@@ -116,6 +118,35 @@ class RedirectFirst(unittest.TestCase):
                 self.assertEqual(decision, 'deny')
                 self.assertIn('protected folder', reason(out))
         for written in glued_rows('allow'):  # operator characters in quotes are text; a glued write elsewhere is fine
+            with self.subTest(cmd=written):
+                self.assertEqual(bash(written, cwd=WORK)[0], None)
+
+    def test_a_named_descriptor_is_read_like_a_number_in_front_of_and_behind_the_command(self):
+        # review 6: bash's {name}> opens a descriptor and names it; read as a word, it was the command word
+        named = 'redirect_named_fd.txt'
+        front, behind = glued_rows('front', named), glued_rows('behind', named)
+        self.assertGreaterEqual(len(front), 6)
+        cp_family = ('cp a.csv lake-data/', 'rsync -a src/ lake-data/', 'scp host:x lake-data/', 'ln -s ~/x lake-data/l',
+                     'install -m 644 a.csv lake-data/', 'ditto src lake-data')
+        for cmd in list(FAMILIES.values()) + list(cp_family):
+            for form in front + behind:
+                twin = re.sub(r'\{[^{}]*\}', '3', form)  # the numbered twin: 3 for the {name}
+                with self.subTest(cmd=cmd, form=form):
+                    self.assertNotEqual(form, twin)
+                    self.same_as_plain(twin % cmd, form % cmd)
+        for k, (key, cmd) in enumerate(deny_rows()):
+            form = front[k % len(front)]  # each deny row behind one of the named spellings, in turn
+            with self.subTest(key=key, cmd=form % cmd):
+                self.same_as_plain(cmd, form % cmd)
+
+    def test_a_named_descriptor_write_is_judged(self):
+        named = 'redirect_named_fd.txt'
+        for written in glued_rows('write', named):
+            with self.subTest(cmd=written):
+                decision, out = bash(written, cwd=WORK)
+                self.assertEqual(decision, 'deny')
+                self.assertIn('protected folder', reason(out))
+        for written in glued_rows('allow', named):
             with self.subTest(cmd=written):
                 self.assertEqual(bash(written, cwd=WORK)[0], None)
 

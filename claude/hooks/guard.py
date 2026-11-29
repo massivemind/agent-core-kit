@@ -866,7 +866,7 @@ def shell_words(text, split=True):
         i += 1
         if c in SHELL_WHITESPACE or c in ';&|()<>':
             if cur is not None:
-                if c in '<>' and cur[0].isdigit() and not cur[4]:
+                if c in '<>' and descriptor_word(cur[0]) and not cur[4]:
                     descriptors.add(len(words))
                 words.append(cur)
             cur = None
@@ -1172,6 +1172,13 @@ def flag_parts(args, value_opts=(), value_letters=''):
 REDIRECT_OPERATORS = {'<', '>', '>>', '>|', '&>', '&>>', '<>', '<<', '<<-', '<<<', '>&', '<&'}
 CONTROL_OPERATORS = {'&&', '||', ';;&', ';;', ';&', '|&', ';', '&', '|', '(', ')'}
 SHELL_OPERATORS = sorted(CONTROL_OPERATORS | REDIRECT_OPERATORS, key=lambda op: (-len(op), op))
+NAMED_DESCRIPTOR = re.compile(r'\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\[\]]+\])?\}')  # bash's {name} or {name[i]}
+
+
+def descriptor_word(word):
+    """The descriptor written in front of a redirection: a number (2>), or bash's {name}, for which the redirection
+    opens a new descriptor and stores its number in that variable ({fd}>file, {fd}>&-, {in}<file)."""
+    return word.isdigit() or bool(NAMED_DESCRIPTOR.fullmatch(word))
 
 
 def operator_parts(run):
@@ -1200,7 +1207,8 @@ def redirects_last(cmd):
     """A simple command with every redirection moved behind its words, in their own order. bash takes a redirection
     out of the word list wherever it stands and applies them left to right, so `2>/dev/null git reset --hard` is
     `git reset --hard 2>/dev/null`: the command word is the first word that is not a redirection (nor its target or
-    the descriptor number in front of it). The tokens themselves are kept, quoting and provenance included."""
+    the descriptor in front of it, a number or bash's {name}). The tokens themselves are kept, quoting and provenance
+    included."""
     def syntax(word):
         return getattr(getattr(word, 'source_operand', word), 'quoted', False) is not True
 
@@ -1213,7 +1221,7 @@ def redirects_last(cmd):
         if operator(a):
             redirs.extend(cmd[k:k + 2])
             k += 2
-        elif (a.isdigit() and syntax(a) and getattr(getattr(a, 'source_operand', a), 'redirect_descriptor', False)
+        elif (descriptor_word(a) and syntax(a) and getattr(getattr(a, 'source_operand', a), 'redirect_descriptor', False)
               and k + 1 < len(cmd) and operator(cmd[k + 1])):
             redirs.extend(cmd[k:k + 3])
             k += 3
@@ -1239,9 +1247,9 @@ def split_redirects(args):
         if operator(a):
             redirs.append((a, args[k + 1] if k + 1 < len(args) else ''))
             k += 2
-        elif (a.isdigit() and syntax(a) and getattr(getattr(a, 'source_operand', a), 'redirect_descriptor', False)
+        elif (descriptor_word(a) and syntax(a) and getattr(getattr(a, 'source_operand', a), 'redirect_descriptor', False)
               and k + 1 < len(args) and operator(args[k + 1])):
-            k += 1  # the 2 of 2>/dev/null
+            k += 1  # the 2 of 2>/dev/null, the {fd} of {fd}>/dev/null
         else:
             plain.append(a)
             k += 1
