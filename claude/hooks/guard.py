@@ -1142,9 +1142,39 @@ def flag_parts(args, value_opts=(), value_letters=''):
     return short, long_, pos
 
 
+REDIRECT_OPERATORS = {'<', '>', '>>', '>|', '&>', '&>>', '<>', '<<', '<<-', '<<<', '>&', '<&'}
+
+
+def redirects_last(cmd):
+    """A simple command with every redirection moved behind its words, in their own order. bash takes a redirection
+    out of the word list wherever it stands and applies them left to right, so `2>/dev/null git reset --hard` is
+    `git reset --hard 2>/dev/null`: the command word is the first word that is not a redirection (nor its target or
+    the descriptor number in front of it). The tokens themselves are kept, quoting and provenance included."""
+    def syntax(word):
+        return getattr(getattr(word, 'source_operand', word), 'quoted', False) is not True
+
+    def operator(word):
+        return word in REDIRECT_OPERATORS and syntax(word)
+
+    words, redirs, k = [], [], 0
+    while k < len(cmd):
+        a = cmd[k]
+        if operator(a):
+            redirs.extend(cmd[k:k + 2])
+            k += 2
+        elif (a.isdigit() and syntax(a) and getattr(getattr(a, 'source_operand', a), 'redirect_descriptor', False)
+              and k + 1 < len(cmd) and operator(cmd[k + 1])):
+            redirs.extend(cmd[k:k + 3])
+            k += 3
+        else:
+            words.append(a)
+            k += 1
+    return words + redirs if redirs else list(cmd)
+
+
 def split_redirects(args):
     """(operands, [(operator, target)]) with redirections such as < file, <<EOF markers and <<< string taken out."""
-    operators = {'<', '>', '>>', '>|', '&>', '&>>', '<>', '<<', '<<-', '<<<', '>&', '<&'}
+    operators = REDIRECT_OPERATORS
 
     def syntax(word):
         return getattr(getattr(word, 'source_operand', word), 'quoted', False) is not True
@@ -3607,6 +3637,8 @@ def analyze_command(toks, depth, raw=None, mutations=None):
         if got:
             return lake_deny(got)
         return move_decision(dest, sources, depth)
+    if prog in ('cp', 'rsync', 'ditto', 'install', 'scp', 'ln', 'link'):
+        args = split_redirects(args)[0]  # a redirection is no operand, wherever it stands: never the destination
     if prog in ('cp', 'rsync', 'ditto', 'install', 'scp'):
         dest, p = destination(args, {'rsync': 'BeT@fM', 'scp': 'PioFclSJ', 'install': 'gmoSt'}.get(prog, 't'))
         got = PROTECTED.hit(dest) if dest and (prog != 'scp' or not re.match(r'^[^/]*:', dest)) else False
@@ -4682,6 +4714,7 @@ def check_tokens(tokens, depth, deferred=False, mutations=None):
                     STATE['cwd'], STATE['vars'], STATE['restricted'], STATE['unknown'], STATE['cwd_candidates'], scopes, cond_cd, cond_vars = stack.pop()
                 pipe = [['<group>']]
             else:
+                cmd = redirects_last(cmd)  # a redirection before the command word must not hide the command
                 for inner in command_substitutions(cmd):
                     decision = sub_script(inner, depth + 1)
                     if decision:
@@ -4794,7 +4827,7 @@ def scan_moves(norm, depth=0):
     for inner in substitutions(norm) + heredoc_substitutions(norm):
         text = normalize(inner)
         for cmd in simple_commands(tokens_of(text)):
-            cmd = strip_prefix(cmd)
+            cmd = strip_prefix(redirects_last(cmd))
             head = git_head(cmd[1:]) if cmd and os.path.basename(cmd[0]) == 'git' else None
             if head:
                 note_move(head[1], head[2], head[3], head[0])
