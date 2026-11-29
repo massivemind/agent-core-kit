@@ -203,7 +203,9 @@ class RoutineCommandsPass(unittest.TestCase):
                 self.assertEqual(bash(cmd + ' && true', cwd=REPO, local=local)[0], None)
 
     def test_the_resolved_forms_keep_the_trash_and_staging_rules_in_a_repo(self):
-        repo = os.path.realpath(tempfile.mkdtemp(prefix='akit-resolved-'))
+        # Not under a system temp root: with TMPDIR unset, as on a CI runner, mkdtemp lands in /tmp, where every
+        # recursive delete is a temp delete by design (README, "Temp, for recursive deletes"), repo or not.
+        repo = os.path.realpath(tempfile.mkdtemp(prefix='akit-resolved-', dir='/var/tmp'))
         self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
         for folder in ('src', 'dist', os.path.join('sub', 'dist')):
             os.makedirs(os.path.join(repo, folder))
