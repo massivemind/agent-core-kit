@@ -4,6 +4,7 @@ MEDIUM by reach; ops D-2537): bash takes a redirection out of the word list wher
 redirection targets are still judged by the redirect rules. Nothing here runs a command: each one only goes through
 guard.py."""
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -44,6 +45,22 @@ def reason(out):
     return out['hookSpecificOutput'].get('permissionDecisionReason', '') if out else ''
 
 
+def glued_rows(kind):
+    """The rows of one kind in fixtures/redirect_glued.txt (a redirection glued to a control operator)."""
+    rows = []
+    with open(os.path.join(FIXTURES, 'redirect_glued.txt'), encoding='utf-8') as fh:
+        for line in fh:
+            line = line.rstrip('\n')
+            if line.strip() and not line.startswith('#') and line.split('|', 1)[0] == kind:
+                rows.append(line.split('|', 1)[1].replace('\\n', '\n'))
+    return rows
+
+
+def glued_forms():
+    forms = [lambda cmd, form=form: form % cmd for form in glued_rows('form')]
+    return forms + [lambda cmd, form=form: 'bash -c ' + shlex.quote(form % cmd) for form in glued_rows('nested')]
+
+
 class RedirectFirst(unittest.TestCase):
     def same_as_plain(self, plain, written, cwd=WORK, local=None):
         want, got = bash(plain, cwd=cwd, local=local), bash(written, cwd=cwd, local=local)
@@ -73,6 +90,34 @@ class RedirectFirst(unittest.TestCase):
                         '2>/dev/null X=1 git reset --hard', 'echo x | 2>/dev/null git reset --hard'):
             with self.subTest(cmd=written):
                 self.same_as_plain('git reset --hard', written)
+
+    def test_every_deny_row_is_denied_alike_behind_a_glued_redirection(self):
+        # review 6: shlex returns `;>`, `&&<`, `|>` or `(>` as one word, so the redirection hid the command again
+        rows, forms = deny_rows(), glued_forms()
+        self.assertGreaterEqual(len(forms), 12)
+        for k, (key, cmd) in enumerate(rows):
+            written = forms[k % len(forms)](cmd)  # each row behind one of the glued spellings, in turn
+            with self.subTest(key=key, cmd=written):
+                self.same_as_plain(cmd, written)
+
+    def test_each_glued_redirection_in_front_of_each_rule_family(self):
+        for key, cmd in FAMILIES.items():
+            for form in glued_forms():
+                written = form(cmd)
+                with self.subTest(key=key, cmd=written):
+                    self.same_as_plain(cmd, written)
+
+    def test_a_glued_write_redirection_is_judged_and_a_quoted_run_is_a_word(self):
+        rows = glued_rows('write')
+        self.assertGreaterEqual(len(rows), 7)
+        for written in rows:
+            with self.subTest(cmd=written):
+                decision, out = bash(written, cwd=WORK)
+                self.assertEqual(decision, 'deny')
+                self.assertIn('protected folder', reason(out))
+        for written in glued_rows('allow'):  # operator characters in quotes are text; a glued write elsewhere is fine
+            with self.subTest(cmd=written):
+                self.assertEqual(bash(written, cwd=WORK)[0], None)
 
     def test_a_redirection_is_no_operand_of_cp_rsync_scp_or_ln(self):
         # moved behind the words, or written there, it must not be read as the destination

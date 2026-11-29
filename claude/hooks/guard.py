@@ -803,10 +803,28 @@ def tokens_of(text):
         lex.whitespace_split = True
         lex.commenters = ''
         tokens = [ShellToken(word) for word in lex]
+        if any(len(operator_parts(t)) > 1 for t in tokens):
+            tokens = split_operator_runs(text, tokens)
         note_quoting(text, tokens, record_marks=False)
         return tokens
     except ValueError:
         return []  # unbalanced quotes: bash refuses to run it, so there is nothing to judge
+
+
+def split_operator_runs(text, tokens):
+    """shlex returns a run of operator characters as one word, so `true;>f` holds the word `;>`. Split each unquoted run
+    into the operators bash reads there (operator_parts), so the redirection behind a list, pipe or subshell operator
+    is a redirection. When the words of the text do not match the tokenizer's, quoting is unknown and every word is
+    syntax (note_quoting), so every run is split."""
+    words, _ = shell_words(text, split=False)
+    known = [w[0] for w in words] == tokens
+    out = []
+    for k, token in enumerate(tokens):
+        if not known or words[k][7]:
+            out.extend(ShellToken(part) for part in operator_parts(token))
+        else:
+            out.append(token)
+    return out
 
 
 def note_quoting(text, tokens, record_marks=True):
@@ -814,6 +832,34 @@ def note_quoting(text, tokens, record_marks=True):
     single-quoted or escaped ('active'), one that is not quoted at all ('unquoted'), or an unquoted brace expansion
     ('braced'). Keep quoting per token occurrence as well, so quoted reserved words never open or close shell scopes.
     When its words do not match the tokenizer's, every word counts as all three and keyword identity stays unknown."""
+    words, descriptors = shell_words(text)
+    marks = STATE['marks']
+    if [w[0] for w in words] != tokens:
+        if record_marks:
+            for k in marks:
+                marks[k].update(tokens)
+        return
+    for index, (token, (word, active, unquoted, bare, quoted, assignment, sites, _)) in enumerate(zip(tokens, words)):
+        token.quoted = quoted
+        token.assignment = assignment
+        token.expansion_sites = frozenset(sites)
+        token.unquoted_expansion = unquoted
+        token.unquoted_pattern = bool(GLOB.search(bare) or ('{' in bare and (',' in bare or '..' in bare)))
+        token.redirect_descriptor = index in descriptors
+        if not record_marks:
+            continue
+        if active:
+            marks['active'].add(word)
+        if unquoted:
+            marks['unquoted'].add(word)
+        if '{' in bare and (',' in bare or '..' in bare):
+            marks['braced'].add(word)
+
+
+def shell_words(text, split=True):
+    """The words of text as bash splits them, each [decoded, active, unquoted, bare, quoted, NAME=, sites, operator run],
+    and the indexes of the words that are the descriptor of the redirection right behind them (2>, {fd}>). An unquoted
+    run of operator characters is one word, or with split its operators (operator_parts)."""
     words, cur, i, n, descriptors = [], None, 0, len(text), set()
     while i < n:
         c = text[i]
@@ -828,10 +874,11 @@ def note_quoting(text, tokens, record_marks=True):
                 start = i - 1
                 while i < n and text[i] in ';&|()<>':
                     i += 1
-                words.append([text[start:i], False, False, '', False, False, set()])
+                for part in operator_parts(text[start:i]) if split else [text[start:i]]:
+                    words.append([part, False, False, '', False, False, set(), True])
             continue
         if cur is None:
-            cur = ['', False, False, '', False, False, set()]  # decoded, active, unquoted, bare, quoted, NAME=, sites
+            cur = ['', False, False, '', False, False, set(), False]  # decoded, active, unquoted, bare, quoted, NAME=, sites, run
         if c == '\\' and i < n:
             cur[4] = True
             cur[0] += text[i]
@@ -865,27 +912,7 @@ def note_quoting(text, tokens, record_marks=True):
             cur[3] += c
     if cur is not None:
         words.append(cur)
-    marks = STATE['marks']
-    if [w[0] for w in words] != tokens:
-        if record_marks:
-            for k in marks:
-                marks[k].update(tokens)
-        return
-    for index, (token, (word, active, unquoted, bare, quoted, assignment, sites)) in enumerate(zip(tokens, words)):
-        token.quoted = quoted
-        token.assignment = assignment
-        token.expansion_sites = frozenset(sites)
-        token.unquoted_expansion = unquoted
-        token.unquoted_pattern = bool(GLOB.search(bare) or ('{' in bare and (',' in bare or '..' in bare)))
-        token.redirect_descriptor = index in descriptors
-        if not record_marks:
-            continue
-        if active:
-            marks['active'].add(word)
-        if unquoted:
-            marks['unquoted'].add(word)
-        if '{' in bare and (',' in bare or '..' in bare):
-            marks['braced'].add(word)
+    return words, descriptors
 
 
 
@@ -1143,6 +1170,30 @@ def flag_parts(args, value_opts=(), value_letters=''):
 
 
 REDIRECT_OPERATORS = {'<', '>', '>>', '>|', '&>', '&>>', '<>', '<<', '<<-', '<<<', '>&', '<&'}
+CONTROL_OPERATORS = {'&&', '||', ';;&', ';;', ';&', '|&', ';', '&', '|', '(', ')'}
+SHELL_OPERATORS = sorted(CONTROL_OPERATORS | REDIRECT_OPERATORS, key=lambda op: (-len(op), op))
+
+
+def operator_parts(run):
+    """A run of operator characters as bash reads it: the longest operator at each point. A run of control operators
+    with redirection operators glued behind it (`;>`, `&&<`, `|>`, `(>`, `;<<<`) is the control run and then each
+    redirection, every one its own word; any other run (one redirection, control operators only, a control operator
+    after a redirection) stays the one word it was."""
+    if run in REDIRECT_OPERATORS or not ('<' in run or '>' in run):
+        return [run]
+    parts, i = [], 0
+    while i < len(run):
+        op = next((o for o in SHELL_OPERATORS if run.startswith(o, i)), None)
+        if op is None:
+            return [run]
+        parts.append(op)
+        i += len(op)
+    k = 0
+    while k < len(parts) and parts[k] in CONTROL_OPERATORS:
+        k += 1
+    if not k or any(p in CONTROL_OPERATORS for p in parts[k:]):
+        return [run]
+    return [''.join(parts[:k])] + parts[k:]
 
 
 def redirects_last(cmd):
