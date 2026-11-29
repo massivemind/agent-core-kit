@@ -3,7 +3,8 @@
 #   form    the command goes in at %s; it must be judged exactly as it is without the redirection
 #   nested  the same, as the script of bash -c
 #   write   a glued write redirection into the protected folder: denied as a protected write
-#   allow   the same characters quoted, or a glued redirection that writes nowhere protected: not denied
+#   allow   the same characters quoted, or a glued redirection that writes nowhere protected, the quoting of the
+#           other words kept: not denied
 form|true&&>/dev/null %s
 form|true;>/dev/null %s
 form|(>/dev/null %s)
@@ -30,3 +31,6 @@ allow|echo ';>' x
 allow|true;>out.log echo hi
 allow|(</dev/null git status)
 allow|git log -1 |>/dev/null cat
+allow|true;>out.log echo '&&' rm -rf src
+allow|true;>out.log echo 'if' x
+allow|(>out.log echo '|' git reset --hard)
