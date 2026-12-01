@@ -3,7 +3,11 @@
 
   build.py                              write build/ (rendered CLAUDE.md, AGENTS.md, subagents, skills, settings, Codex files)
   build.py --check                      compare what is installed with build/; exit 1 on drift
-  build.py --validate                   exit 1 if ~/.claude/settings.json, ~/.codex/hooks.json or local/config.json is not valid JSON
+  build.py --validate                   exit 1 if ~/.claude/settings.json, ~/.codex/hooks.json or local/config.json is not valid
+                                        JSON or has a nested shape the merge cannot use
+  build.py --check --after-install      the installer's last step: exit 1 for a missing control, 3 when only Codex files wait
+  build.py --rollback JOURNAL           put back what a failed install changed (install.sh runs it)
+  build.py --commit JOURNAL             drop the journal of a successful install
   build.py --snapshot                   copy the files the first install may change into the backup (symlinks noted)
   build.py --install-claude             CLAUDE.md, subagents, hooks, .core-dir and .local-dir into ~/.claude
   build.py --install-skills             skills into ~/.claude/skills and ~/.agents/skills (Codex scans it)
@@ -97,6 +101,11 @@ def is_exec(path):
     return bool(os.stat(path).st_mode & 0o111)
 
 
+def _inside(path, folder):
+    path, folder = os.path.abspath(path), os.path.abspath(folder)
+    return path == folder or path.startswith(folder + os.sep)
+
+
 def dedupe(items):
     return list(dict.fromkeys(items))
 
@@ -109,6 +118,8 @@ def write_bytes(path, data, exe=False, mode=None):
     """Private atomic write; only publish after permissions succeed. Resolves a symlinked target first."""
     if os.path.islink(path):
         path = os.path.realpath(path)
+    if not _inside(path, BUILD):
+        common.journal_before(path)  # a failed install puts this file back (install.sh sets AGENT_CORE_JOURNAL)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix='.' + os.path.basename(path) + '.agent-core-', dir=os.path.dirname(path))
     try:
@@ -247,6 +258,7 @@ class Backup(object):
 
     def move(self, path):
         dst = unique(os.path.join(self.dir(), self.rel(path)))
+        common.journal_move(path, dst)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.move(path, dst)
         self.count += 1
@@ -306,6 +318,7 @@ def save_state():
         return
     write_json(state_path(), _STATE)
     if os.path.isfile(LEGACY_STATE):  # migrated: the copy in local/ is the one that counts now
+        common.journal_before(LEGACY_STATE)
         os.unlink(LEGACY_STATE)
 
 
@@ -339,12 +352,13 @@ def put_bytes(data, dst, exe=False, mine_file=True, mode=None, original=False):
         cur = digest(dst)
         if cur == new:
             if exe and not os.access(dst, os.X_OK):
+                common.journal_before(dst)
                 os.chmod(dst, os.stat(dst).st_mode | 0o111)
             if mine_file:
                 state()['files'][dst] = new
             return 'same'
-        if not mine_file or state()['files'].get(dst) != cur:
-            BACKUP.save(dst, label)
+        if not mine_file or state()['files'].get(dst) != cur or os.environ.get('AGENT_CORE_VERSION_SNAPSHOT') == '1':
+            BACKUP.save(dst, label)  # an update's sync also keeps the kit's own previous copy: the version snapshot
         if original and not generated_by_kit(dst):
             note_original(shown, new)
         status = 'updated'
@@ -442,19 +456,24 @@ def build_core_dir():
     write_bytes(os.path.join(BUILD, 'claude', 'local-dir'), (common.LOCAL + '\n').encode('utf-8'))
 
 
+FILE_TOOLS = ('Edit', 'Write', 'MultiEdit', 'NotebookEdit')  # every Claude Code tool that writes a file
+
+
 def protected_rules(dirs):
-    """Deny rules keeping agents from editing the user's read-only data folders (config protected_dirs)."""
+    """Deny rules keeping every file-writing tool out of the user's read-only data folders (config protected_dirs).
+    budget.py checks the same folders on each call, with symlinks resolved."""
     rules = []
     for d in ([dirs] if isinstance(dirs, str) else (dirs or [])):
         d = str(d).strip().rstrip('/')
         if not d or d in ('~', '/'):
             continue
         if d.startswith('~'):
-            rules.append('Edit(%s/**)' % d)
+            spec = '%s/**' % d
         elif d.startswith('/'):
-            rules.append('Edit(/%s/**)' % d)
+            spec = '/%s/**' % d
         else:
-            rules.append('Edit(**/%s/**)' % d.strip('/'))
+            spec = '**/%s/**' % d.strip('/')
+        rules += ['%s(%s)' % (tool, spec) for tool in FILE_TOOLS]
     return dedupe(rules)
 
 
@@ -521,11 +540,12 @@ def codex_rules():
 
 
 def codex_hooks():
-    def hook(mode, timeout=10):
-        return {'type': 'command', 'command': '%s %s %s' % (HOOK_PYTHON, CODEX_HOOK_SCRIPT, mode), 'timeout': timeout}
+    def hook(mode):
+        return {'type': 'command', 'command': '%s %s %s' % (HOOK_PYTHON, CODEX_HOOK_SCRIPT, mode),
+                'timeout': common.CODEX_HOOK_TIMEOUTS[mode]}
     return {'PreToolUse': [{'matcher': '^Bash$', 'hooks': [hook('pre-bash')]},
                            {'matcher': '^apply_patch$', 'hooks': [hook('pre-patch')]}],
-            'SessionStart': [{'matcher': '^startup$', 'hooks': [hook('session-start', 15)]}],
+            'SessionStart': [{'matcher': '^startup$', 'hooks': [hook('session-start')]}],
             'UserPromptSubmit': [{'hooks': [hook('prompt')]}],
             'Stop': [{'hooks': [hook('stop')]}]}
 
@@ -649,19 +669,51 @@ def managed_pairs():
 
 # ---------------------------------------------------------------- install
 
+ARCHIVE_FLAG = '--archive-removed'
+
+
+def archive_removed():
+    """install.sh --sync --archive-removed: the user confirmed that removed kit agents and skills may be archived."""
+    return os.environ.get('AGENT_CORE_ARCHIVE_REMOVED') == '1'
+
+
+def still_active(kind, name, dest):
+    print('%s: %s is no longer in agent-core-kit but is still installed in %s, so it stays active. Archive it (moved '
+          'into the backup, restorable) with: %s %s' % (kind, name, common.tilde(dest), sync_cmd(), ARCHIVE_FLAG))
+
+
 def write_agent_manifest(dest, all_pairs, owned_pairs):
     """List the agent files the kit manages in dest (the same manifest skills use), so a same-named file of yours is
-    never taken for the kit's. A file the kit no longer ships stays listed while it exists."""
+    never taken for the kit's. A file the kit no longer ships stays listed (and --check reports it) while it exists,
+    unless the sync was confirmed with --archive-removed, which moves it into the backup."""
     if not os.path.isdir(dest):
         return
     kit = set(os.path.basename(d) for _, d in all_pairs)
     mine_now = [os.path.basename(d) for _, d in owned_pairs if os.path.exists(d)]
-    gone = [g for g in read_manifest(dest) if g not in kit and os.path.exists(os.path.join(dest, g))]
+    gone = [g for g in read_manifest(dest) if g not in kit and os.path.lexists(os.path.join(dest, g))]
+    if archive_removed():
+        for g in gone:
+            print('agents: archived %s, which the kit no longer ships, to %s' % (g, common.tilde(
+                BACKUP.move(os.path.join(dest, g)))))
+        gone = []
     write_json(manifest_path(dest), {'managed': sorted(set(mine_now + gone)),
                                               'source': os.path.join(CORE, 'claude', 'agents')})
     for g in gone:
-        print('agents: %s is no longer in agent-core-kit; archive it with: %s %s'
-              % (g, common.kit_cmd('bin/trash.py'), common.tilde(os.path.join(dest, g))))
+        still_active('agents', g, dest)
+
+
+def removed_managed():
+    """Installed agents and skills the kit's manifests own but the kit no longer ships."""
+    out = []
+    for dest, ships in ((claude_agents_dir(), [os.path.basename(d) for _, d in claude_agent_pairs()]),
+                        (codex_agents_dir(), [os.path.basename(d) for _, d in codex_agent_pairs()])):
+        out += [os.path.join(dest, g) for g in read_manifest(dest) if g not in ships and
+                os.path.lexists(os.path.join(dest, g))]
+    for dest, tool in zip(SKILL_DIRS, ('claude', 'codex')):
+        names = skills_for(tool)
+        out += [os.path.join(dest, g) for g in read_manifest(dest) if g not in names and
+                os.path.lexists(os.path.join(dest, g))]
+    return out
 
 
 def report_alone(alone, dest):
@@ -695,12 +747,29 @@ def manifest_path(dest):
     return os.path.join(dest, MANIFEST)
 
 
+_REFUSED_ENTRIES = set()
+
+
+def plain_name(entry):
+    """A manifest entry names one file or folder directly inside its folder: no separator, no . or .., not absolute."""
+    return (isinstance(entry, str) and entry not in ('', '.', '..') and '/' not in entry and os.sep not in entry
+            and '\\' not in entry and '\x00' not in entry and not os.path.isabs(entry))
+
+
 def read_manifest(dest):
+    """The names the kit manages in dest. An entry that is not a plain name (a path with / or ..) is refused and
+    named once: sync, --archive-removed and --uninstall never reach outside dest through it."""
     try:
         with open(manifest_path(dest), encoding='utf-8') as fh:
-            return list(json.load(fh).get('managed') or [])
+            listed = list(json.load(fh).get('managed') or [])
     except Exception:
         return []
+    for entry in listed:
+        if not plain_name(entry) and (dest, repr(entry)) not in _REFUSED_ENTRIES:
+            _REFUSED_ENTRIES.add((dest, repr(entry)))
+            print('manifest: refused entry %r in %s: not a plain file or folder name, so nothing is done with it'
+                  % (entry, common.tilde(manifest_path(dest))))
+    return [entry for entry in listed if plain_name(entry)]
 
 
 def same_tree(a, b):
@@ -714,6 +783,7 @@ def install_skills():
     build_skills()
     for dest, tool in zip(SKILL_DIRS, ('claude', 'codex')):
         names = skills_for(tool)
+        common.journal_before(dest)  # a skills folder the install creates goes again on a rollback
         os.makedirs(dest, exist_ok=True)
         managed, owned = read_manifest(dest), []
         for n in names:
@@ -725,14 +795,16 @@ def install_skills():
             for p in walk_files(src):
                 put(p, os.path.join(dst, os.path.relpath(p, src)))
             owned.append(n)
-        gone = sorted(set(managed) - set(names))
-        write_json(manifest_path(dest), {
-            'managed': sorted(owned + [g for g in gone if os.path.exists(os.path.join(dest, g))]), 'source': SKILLS})
+        gone = [g for g in sorted(set(managed) - set(names)) if os.path.lexists(os.path.join(dest, g))]
+        if archive_removed():
+            for g in gone:
+                print('skills: archived %s, which the kit no longer ships, to %s' % (g, common.tilde(
+                    BACKUP.archive(os.path.join(dest, g)))))
+            gone = []
+        write_json(manifest_path(dest), {'managed': sorted(owned + gone), 'source': SKILLS})
         print('skills: %d installed in %s' % (len(owned), common.tilde(dest)))
         for g in gone:
-            if os.path.exists(os.path.join(dest, g)):
-                print('skills: %s is no longer in agent-core-kit; archive it with: %s %s'
-                      % (g, common.kit_cmd('bin/trash.py'), common.tilde(os.path.join(dest, g))))
+            still_active('skills', g, dest)
     save_state()
     return 0
 
@@ -958,11 +1030,18 @@ def install_plugin():
         print('plugin: skipped (%s)' % ('no claude CLI' if not claude else 'no vendor/codex-plugin-cc'))
         return 0
     known = os.path.join(PLUGINS_DIR, 'known_marketplaces.json')
+    for registry in (known, os.path.join(PLUGINS_DIR, 'installed_plugins.json')):
+        common.journal_before(registry)  # a failed install puts Claude Code's plugin registry back
+    failed = []
 
     def cli(*args):
-        out = subprocess.run([claude, 'plugin'] + list(args), capture_output=True, text=True, timeout=120)
+        try:
+            out = subprocess.run([claude, 'plugin'] + list(args), capture_output=True, text=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            out = subprocess.CompletedProcess(args, 1, '', str(exc))
         if out.returncode:
             print('plugin: claude plugin %s failed: %s' % (' '.join(args), (out.stderr or out.stdout).strip()[:300]))
+            failed.append(' '.join(args))
         return out.returncode == 0
 
     if PLUGIN_MARKET not in (load_json_safe(known) or {}):
@@ -978,7 +1057,7 @@ def install_plugin():
         write_bytes(known, (json.dumps(data, indent=2) + '\n').encode('utf-8'), mode=file_mode(known, 0o644))
     for p in plugin_problems():
         print(p)
-    return 0
+    return 1 if failed else 0  # a failed plugin command fails the install (and rolls it back)
 
 
 # ---------------------------------------------------------------- settings
@@ -1016,11 +1095,6 @@ def hook_script_archived(entry):
     return True
 
 
-def need_object(data, key, where):
-    if key in data and not isinstance(data[key], dict):
-        raise ValueError('%s: "%s" must be a JSON object. Fix it, then rerun the installer.' % (where, key))
-
-
 def adopt_legacy_auto_env(st, live):
     """An install from before the autoMode.environment lines were recorded one by one kept {had, previous, set} for the
     whole list. Its `set` lines minus `previous` (yours) become the kit's recorded lines, and the old record goes.
@@ -1050,10 +1124,9 @@ def merge_settings(mode):
     if not isinstance(cur, dict):
         raise ValueError('%s is not a JSON object' % common.tilde(path))
     where = common.tilde(path)
-    for key in ('env', 'permissions', 'autoMode'):
-        need_object(cur, key, where)
-    if 'hooks' in cur and not isinstance(cur['hooks'], dict):
-        raise ValueError('%s: "hooks" must be a JSON object. Fix it, then rerun the installer.' % where)
+    problems = settings_problems(cur, where)
+    if problems:
+        raise ValueError('%s. Fix it, then rerun the installer.' % problems[0])
     cfg = common.config()
     st = state()
     changes, created = st['changes'], st['created']
@@ -1174,18 +1247,28 @@ def merge_settings(mode):
 
 # ---------------------------------------------------------------- check
 
-def check():
-    problems = []
+def check(after_install=False):
+    """Drift between the kit and what is installed; exit 1 on drift. after_install (the installer's own last step):
+    exit 1 only for a missing control, 3 when the only gaps are Codex files that wait while Codex runs, and items the
+    install already warned it leaves alone (an autoMode.environment that is not a list, a memories pin it could not
+    write safely, Codex plugin gaps after its commands ran) do not count."""
+    problems, waiting, tolerated = [], [], []
     try:
         build(quiet=True)
     except OSError as exc:
         print(exc)
         return 1
+    codex_waits = after_install and os.path.isdir(CODEX_DIR) and codex_running()
+    codex_rulebook = os.path.join(CODEX_DIR, 'AGENTS.md')
     for src, dst in managed_pairs():
+        bucket = waiting if codex_waits and _inside(dst, CODEX_DIR) and dst != codex_rulebook else problems
         if not os.path.exists(dst):
-            problems.append('missing  ' + dst)
+            bucket.append('missing  ' + dst)
         elif digest(src) != digest(dst):
-            problems.append('differs  ' + dst)
+            bucket.append('differs  ' + dst)
+    for path in removed_managed():  # named by the sync; archived only after --archive-removed
+        (tolerated if after_install else problems).append(
+            'removed  %s (no longer in the kit, still active; archive it with: %s %s)' % (path, sync_cmd(), ARCHIVE_FLAG))
     ours = load_json(os.path.join(BUILD, 'claude', 'settings.json')) or {}
     cur = load_json_safe(os.path.join(CLAUDE_DIR, 'settings.json')) or {}
     if cur.get('model') != ours.get('model'):
@@ -1214,27 +1297,76 @@ def check():
     live_env = (cur.get('autoMode') or {}).get('environment')
     if ours.get('autoMode') and any(l not in (live_env if isinstance(live_env, list) else [])
                                     for l in ours['autoMode']['environment']):
-        problems.append('settings: autoMode.environment differs from auto_mode_environment in config')
+        (tolerated if after_install and not isinstance(live_env, list) else problems).append(
+            'settings: autoMode.environment differs from auto_mode_environment in config')
     if os.path.isdir(CODEX_DIR):
         live = (load_json_safe(os.path.join(CODEX_DIR, 'hooks.json')) or {}).get('hooks') or {}
         for event, entries in codex_hooks().items():
             if any(e not in (live.get(event) or []) for e in entries):
-                problems.append('codex: agent-core %s hook missing from ~/.codex/hooks.json' % event)
+                (waiting if codex_waits else problems).append(
+                    'codex: agent-core %s hook missing from ~/.codex/hooks.json' % event)
         if (common.config().get('codex') or {}).get('pin_memories_off'):
             config = os.path.join(CODEX_DIR, 'config.toml')
             if not memories_pinned(common.read(config) if os.path.isfile(config) else ''):
-                problems.append('codex: features.memories is not pinned to false in ~/.codex/config.toml')
+                (waiting if codex_waits else tolerated if after_install else problems).append(
+                    'codex: features.memories is not pinned to false in ~/.codex/config.toml')
     if os.path.isdir(PLUGIN_SRC) and shutil.which('claude'):
-        problems += plugin_problems()
+        # the Codex plugin adds commands, not a guard: after an install whose plugin commands all ran, its gaps are
+        # reported (above, by install_plugin) and do not undo the install
+        (tolerated if after_install else problems).extend(plugin_problems())
     for p in problems:
         print(p)
-    print('drift: %d item(s). Fix with: %s' % (len(problems), sync_cmd()) if problems else 'in sync')
-    return 1 if problems else 0
+    if not after_install:
+        print('drift: %d item(s). Fix with: %s' % (len(problems), sync_cmd()) if problems else 'in sync')
+        return 1 if problems else 0
+    for p in waiting:
+        print('waiting for Codex to close: ' + p)
+    for p in tolerated:
+        print('left alone, as warned above: ' + p)
+    if problems:
+        print('check: %d control(s) missing after the install' % len(problems))
+        return 1
+    print('in sync%s' % (': every control is installed except the Codex files that wait' if waiting else ''))
+    return 3 if waiting else 0
+
+
+def hooks_problems(hooks, where):
+    """Shape problems of a "hooks" object: event -> list of entries, each an object whose "hooks" is a list."""
+    if not isinstance(hooks, dict):
+        return ['%s: "hooks" must be a JSON object' % where]
+    out = []
+    for event, entries in hooks.items():
+        if not isinstance(entries, list):
+            out.append('%s: hooks.%s must be a list' % (where, event))
+            continue
+        for e in entries:
+            if not isinstance(e, dict) or ('hooks' in e and not isinstance(e['hooks'], list)):
+                out.append('%s: an entry of hooks.%s must be an object whose "hooks" is a list' % (where, event))
+    return out
+
+
+def settings_problems(data, where):
+    """Every shape the merge relies on, checked before the install changes anything."""
+    out = []
+    for key in ('env', 'permissions', 'autoMode'):
+        if key in data and not isinstance(data[key], dict):
+            out.append('%s: "%s" must be a JSON object' % (where, key))
+    perms = data.get('permissions')
+    if isinstance(perms, dict):
+        for key in ('allow', 'deny', 'ask'):
+            if key in perms and not (isinstance(perms[key], list) and all(isinstance(r, str) for r in perms[key])):
+                out.append('%s: permissions.%s must be a list of strings' % (where, key))
+    if 'hooks' in data:
+        out += hooks_problems(data['hooks'], where)
+    return out
 
 
 def validate():
+    """Everything the install reads, checked before it changes anything: valid JSON objects, and the nested shapes
+    the settings merge and the Codex hooks merge rely on."""
     bad = 0
-    for path in (os.path.join(CLAUDE_DIR, 'settings.json'), os.path.join(CODEX_DIR, 'hooks.json'), common.CONFIG_PATH):
+    claude_settings, codex_hooks_path = os.path.join(CLAUDE_DIR, 'settings.json'), os.path.join(CODEX_DIR, 'hooks.json')
+    for path in (claude_settings, codex_hooks_path, common.CONFIG_PATH):
         try:
             data = load_json(path)
         except ValueError as exc:
@@ -1248,7 +1380,106 @@ def validate():
         if data is not None and not isinstance(data, dict):
             print('%s must hold a JSON object. Fix it, then rerun the installer.' % common.tilde(path))
             bad = 1
+            continue
+        if data is None:
+            continue
+        nested = (settings_problems(data, common.tilde(path)) if path == claude_settings else
+                  hooks_problems(data['hooks'], common.tilde(path)) if path == codex_hooks_path and 'hooks' in data
+                  else [])
+        for problem in nested:
+            print('%s. Fix it, then rerun the installer.' % problem)
+            bad = 1
     return bad
+
+
+# ---------------------------------------------------------------- the install journal: roll a failed install back
+
+def _in_place(e, jdir):
+    """True when the journal entry's path is already as the journal recorded it, so putting it back changes nothing."""
+    path, kind = e.get('path'), e.get('kind')
+    if kind == 'move':
+        return os.path.lexists(e['src']) and not os.path.lexists(e['dst'])
+    if kind == 'file':
+        if os.path.islink(path) or not os.path.isfile(path):
+            return False
+        with open(os.path.join(jdir, 'files', e['copy']), 'rb') as fh, open(path, 'rb') as cur:
+            same = fh.read() == cur.read()
+        return same and (os.stat(path).st_mode & 0o7777) == e.get('mode', 0o644)
+    if kind == 'link':
+        return os.path.islink(path) and os.readlink(path) == e['target']
+    if kind == 'absent':
+        return not os.path.lexists(path)
+    return True  # 'dir': a folder that was there is left as it is
+
+
+def rollback(jdir):
+    """Put back everything the journal recorded, newest first: file contents and modes, symlinks, moves, and the files
+    and folders the failed run created. A path already as it was is left untouched (so a read-only folder whose files
+    never changed needs no write). Returns the number of paths that still differ from the journal."""
+    os.environ.pop('AGENT_CORE_JOURNAL', None)  # putting files back must not journal them again
+    entries = []
+    try:
+        with open(os.path.join(jdir, common.JOURNAL_INDEX), encoding='utf-8') as fh:
+            entries = [json.loads(line) for line in fh if line.strip()]
+    except OSError:
+        pass
+    failed, undone, kept = 0, 0, []
+    for e in reversed(entries):
+        path, kind = e.get('path'), e.get('kind')
+        try:
+            if _in_place(e, jdir):
+                continue
+        except (OSError, KeyError, ValueError):
+            pass  # cannot tell: try to put it back
+        try:
+            if kind == 'move':
+                if os.path.lexists(e['dst']) and not os.path.lexists(e['src']):
+                    os.makedirs(os.path.dirname(e['src']), exist_ok=True)
+                    shutil.move(e['dst'], e['src'])
+            elif kind == 'file':
+                with open(os.path.join(jdir, 'files', e['copy']), 'rb') as fh:
+                    data = fh.read()
+                if os.path.islink(path):
+                    os.unlink(path)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                fd, tmp = tempfile.mkstemp(prefix='.agent-core-rollback-', dir=os.path.dirname(path))
+                with os.fdopen(fd, 'wb') as fh:
+                    fh.write(data)
+                os.chmod(tmp, e.get('mode', 0o644))
+                os.replace(tmp, path)
+            elif kind == 'link':
+                if os.path.islink(path) or os.path.isfile(path):
+                    os.unlink(path)
+                os.symlink(e['target'], path)
+            elif kind == 'absent':
+                if os.path.islink(path) or os.path.isfile(path):
+                    os.unlink(path)
+                elif os.path.isdir(path):
+                    try:
+                        os.rmdir(path)
+                    except OSError:
+                        kept.append(path)  # holds files this run did not write (a CLI's cache, another process)
+                        continue
+            undone += 1
+        except (OSError, KeyError, ValueError) as exc:
+            failed += 1
+            print('rollback: could not put back %s: %s' % (common.tilde(str(path)), exc), file=sys.stderr)
+    for path in kept:
+        print('rollback: left %s, which holds files this install did not record' % common.tilde(path), file=sys.stderr)
+    print('rollback: %d change(s) undone, %d already as they were%s'
+          % (undone, len(entries) - undone - failed - len(kept),
+             ', %d could not be put back; the journal stays in %s' % (failed, common.tilde(jdir)) if failed else ''),
+          file=sys.stderr)
+    if not failed:
+        shutil.rmtree(jdir, ignore_errors=True)
+    return failed
+
+
+def commit(jdir):
+    """The install succeeded: its journal is no longer needed."""
+    if os.path.basename(jdir).startswith('.journal-') and os.path.isdir(jdir):
+        shutil.rmtree(jdir, ignore_errors=True)
+    return 0
 
 
 # ---------------------------------------------------------------- snapshot, clean slate, uninstall, restore
@@ -1684,12 +1915,19 @@ def main():
     ap.add_argument('--clean-slate', action='store_true')
     ap.add_argument('--uninstall', action='store_true')
     ap.add_argument('--restore', metavar='NAME')
+    ap.add_argument('--after-install', action='store_true', help='with --check: the installer\'s final check')
+    ap.add_argument('--rollback', metavar='JOURNAL')
+    ap.add_argument('--commit', metavar='JOURNAL')
     args = ap.parse_args()
     try:
+        if args.rollback:
+            return 1 if rollback(args.rollback) else 0
+        if args.commit:
+            return commit(args.commit)
         if args.validate:
             return validate()
         if args.check:
-            return check()
+            return check(args.after_install)
         if args.snapshot:
             return snapshot()
         if args.restore:

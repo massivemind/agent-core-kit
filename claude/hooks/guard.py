@@ -14,7 +14,9 @@ Deny, each with the alternative to use: staging everything (git add/stage -A/./-
 deleting main, plain force pushes (use --force-with-lease), remote deletes, mirror pushes, hard resets, git clean,
 discarding all changes, force-deleting branches and refs, dropping stashes, removing or pruning worktrees, history
 rewrites, recursive deletes outside build folders and temp inside compound commands, moving worktrees with mv,
-reading env files, writing into the protected folders listed in config protected_dirs, schema changes to the
+reading env files, writing into the protected folders listed in config protected_dirs (through the shell writers this
+guard knows: redirects, file utilities, patch appliers, archive extraction, compressors and downloads; a writer it does
+not know is not checked), schema changes to the
 Supabase projects listed in config protected_supabase outside the repo's scripts/deploy, applying learning-loop
 proposals directly, a shell that runs a script it cannot be shown (a pipe from anything but echo/printf/cat), and
 merging a PR into a gated branch before its review gate passes. A documented provider outage can use
@@ -22,7 +24,8 @@ one real passing review plus passing tests on the same head when config pr_gate 
 The one decision that is not a deny: spawning a subagent on a model listed in config gated_models (and the advisor
 agent) returns "ask", so Claude Code prompts the user; that prompt also appears in bypass mode.
 Prints a decision as JSON, or nothing to let the call through.
-Its own errors deny the call and go to learning/hook-errors.log.
+Its own errors deny the call and go to learning/hook-errors.log; so does hook input that is not valid JSON, and so
+does every Bash, Agent and SQL call while local/config.json exists but cannot be read (one line names the file).
 """
 import fnmatch
 import glob
@@ -67,7 +70,7 @@ SEARCH_VALUE = {'--include', '--exclude', '--exclude-dir', '--exclude-from', '--
                 '--directories', '--devices', '--binary-files', '--threads', '--max-columns', '--sort', '--sortr'}
 PATTERN_OPTS = {'-e', '-f', '--regexp', '--file', '--expression'}
 FILE_FLAGS = {'-g', '--glob', '--iglob', '--include', '-f', '--file'}  # options whose value is a file or a file glob
-LAKE_WRITERS = {'tee', 'truncate', 'chmod', 'chown', 'touch', 'shred', 'unlink', 'rmdir'}
+LAKE_WRITERS = {'tee', 'truncate', 'chmod', 'chown', 'touch', 'shred', 'unlink', 'rmdir', 'mkdir', 'mkfifo', 'mknod'}
 REGENERABLE = {'node_modules', 'dist', '.next', '.turbo', '.cache', 'coverage', '.pytest_cache',
                '.mypy_cache', '.ruff_cache', '__pycache__', '.parcel-cache', '.svelte-kit', '.vite', '.nuxt',
                '.output', '.venv', 'venv', '.vercel', '.wrangler', 'test-results', 'playwright-report', '.eggs'}
@@ -79,7 +82,7 @@ PROJECT_HOMES = {'projects', 'project', 'code', 'dev', 'repos', 'src', 'work', '
 # a script whose first command is rm and that has nothing running before or beside it: no heredoc, substitution, redirect,
 # pipe, background job, group or eval (&& and || are fine)
 PLAIN_RM = re.compile(r'^\s*rm\s(?!.*(?:[<>`({]|\$\(|(?<!&)&(?!&)|(?<!\|)\|(?!\|)|\b(?:eval|exec|source)\b))', re.S)
-TEMP_ROOTS = ('/tmp', '/private/tmp', '/var/folders', '/private/var/folders')
+SYSTEM_TEMP_ROOTS = ('/tmp', '/private/tmp', '/var/folders', '/private/var/folders')  # TEMP_ROOTS adds the hook's own
 MAIN_REFS = {'main', 'master', 'refs/heads/main', 'refs/heads/master'}
 GIT_KNOWN = {'add', 'am', 'apply', 'archive', 'bisect', 'blame', 'branch', 'bundle', 'cat-file', 'check-ignore', 'checkout',
              'cherry', 'cherry-pick', 'clean', 'clone', 'commit', 'commit-tree', 'config', 'count-objects', 'credential',
@@ -114,6 +117,7 @@ DB_WRITE = re.compile(r'\b(insert|update|delete|replace|drop|alter|create|vacuum
                       r'(^|\s)\.(restore|import|recover)\b|\bpragma\s+\w+\s*=', re.I)
 DB_DUMP_TO = re.compile(r'(?:^|\s)\.(?:backup|save|clone)\s+(?:\w+\s+)?[\'"]?([^\s\'"]+)', re.I)
 ASSIGN = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
+APPEND = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*\+=')  # NAME+=value: bash appends, wherever it reads NAME=value
 STRICT_REF = re.compile(r'\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})')
 VAR_REF = re.compile(r'\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?')
 HEREDOC = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
@@ -215,6 +219,51 @@ def _inside(path, folder):
     return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
 
 
+UNKNOWN_VALUE = 'it holds a variable or command substitution whose value the guard cannot tell'
+UNKNOWN_FOLDER = ('it is relative to a folder the guard cannot tell: an earlier cd in this command went to a place it '
+                  'cannot name')
+BIG_GLOB = 'it is a glob with more than 255 matches'
+
+
+class Unplaced:
+    """Protected.hit's answer for a target the guard cannot place: truthy, so every check that denies on a hit still
+    denies, and it carries the operand and the reason for the message (MSG['unplaced'])."""
+
+    def __init__(self, token, reason):
+        self.token, self.reason = token, reason
+
+    def __bool__(self):
+        return True
+
+
+def first_hit(results):
+    """The first True of some Protected.hit results (a target really in a protected folder), else the first Unplaced,
+    else False."""
+    unplaced = None
+    for got in results:
+        if got is True:
+            return True
+        unplaced = unplaced or (got or None)
+    return unplaced or False
+
+
+def shown(token):
+    """A target as the command spells it, a command substitution written back as $(...), for a message."""
+    source = getattr(token, 'source_operand', token)
+    marks = getattr(source, 'substitution_map', None) or {}
+    text = re.sub(r'\$\{(__agent_core_substitution_\d+)\}', lambda m: '$(' + marks.get(m.group(1), '...') + ')', str(source))
+    text = re.sub(r'^-*[A-Za-z][A-Za-z0-9_-]*=(?=.)', '', text) if '=' in text[:40] else text  # of=..., --output=...
+    return text if len(text) <= 120 else text[:117] + '...'
+
+
+def lake_deny(got):
+    """The deny for a truthy Protected.hit result: the protected-folder message for a target really in one, the
+    unplaced message, naming the target, for one the guard cannot place."""
+    if isinstance(got, Unplaced):
+        return 'deny', MSG['unplaced'] % (shown(got.token), got.reason)
+    return 'deny', MSG['lake']
+
+
 class Protected:
     """protected_dirs from config. A bare name (or a relative path with a slash) protects every folder that has it as a
     path component. An absolute or ~ path protects that path only: a target is resolved against the tracked cwd and ~
@@ -274,14 +323,42 @@ class Protected:
         parts = [x for x in c.split('/') if x and '$' not in x and '`' not in x]
         return any(t in _fold('/' + '/'.join(parts) + '/') for t in self.tails)
 
+    def active(self):
+        """True when any protected folder is configured."""
+        return bool(self.paths or self.names)
+
+    def linked(self, token):
+        """How many names the existing regular file token writes to has, when more than one and folders are protected
+        (one of the other names may be in a protected folder: common.linked_elsewhere), else 0."""
+        if not self.active() or getattr(token, 'path_uncertain', False):
+            return 0
+        for c in self._candidates(token):
+            full = self._absolute(c, literal=isinstance(token, ExpandedOperand))
+            links = common.linked_elsewhere(full) if full and not GLOB.search(full) else 0
+            if links:
+                return links
+        return 0
+
+    def write_deny(self, token, ancestor=False):
+        """The deny for a write to token: in a protected folder, or through a hard link a protected folder may share.
+        ancestor: the write also removes what token holds (rm -r), so a folder that holds a protected path counts."""
+        got = self.hit(token, ancestor)
+        if got:
+            return lake_deny(got)
+        links = self.linked(token)
+        return ('deny', MSG['hardlink'] % links) if links else None
+
     def hit(self, token, ancestor=False):
-        """True when token is, or sits in, a protected folder. ancestor: a folder that holds one counts too (rm -r, mv)."""
-        if (self.paths or self.name_re) and getattr(token, 'path_uncertain', False):
-            return True
-        if self.name_re and self.name_re.search(token):
-            return True
+        """True when token is, or sits in, a protected folder. ancestor: a folder that holds one counts too (rm -r, mv).
+        An Unplaced (truthy too) when the guard cannot tell where token is: a variable or substitution it cannot
+        evaluate, a relative path while the working folder is unknown, a glob too big to expand."""
         if not self.paths and not self.name_re:
             return False
+        if self.name_re and self.name_re.search(token):
+            return True  # it names a protected folder, whatever a variable in it holds
+        if getattr(token, 'path_uncertain', False):
+            return Unplaced(token, UNKNOWN_VALUE)
+        unplaced = None
         for c in self._candidates(token):
             full = self._absolute(c, literal=isinstance(token, ExpandedOperand) and not token.path_uncertain)
             if full is None:
@@ -292,11 +369,15 @@ class Protected:
                     for base in bases:
                         candidate = ExpandedOperand(os.path.join(base, os.path.expanduser(c)))
                         candidate.path_uncertain = False
-                        if self.hit(candidate, ancestor):
+                        got = self.hit(candidate, ancestor)
+                        if got is True:
                             return True
+                        unplaced = unplaced or (got or None)
                     continue
-                if STATE['cwd'] is None or self._tail_hit(c):
-                    return True
+                if self._tail_hit(c) or (STATE['cwd'] is None and re.search(r'[$`]', c)):
+                    unplaced = unplaced or Unplaced(token, UNKNOWN_VALUE)
+                elif STATE['cwd'] is None:
+                    unplaced = unplaced or Unplaced(token, UNKNOWN_FOLDER)
                 continue
             if self.name_re and self.name_re.search(full):
                 return True
@@ -313,7 +394,7 @@ class Protected:
                                         os.path.join(resolved, *name[n:])) for n in range(1, len(name))):
                                     return True
                         if count >= 255:
-                            return True  # a larger expansion cannot be established safe during this hook
+                            return Unplaced(token, BIG_GLOB)  # a larger expansion cannot be checked in this hook
                 for q in self.paths:
                     qp = q.split(os.sep)
                     if (len(pat) >= len(qp) or ancestor) and all(
@@ -328,7 +409,7 @@ class Protected:
                 for q in self.paths:
                     if _inside(p, q) or (ancestor and _inside(q, p)):
                         return True
-        return False
+        return unplaced or False
 
 
     def backup(self, token):
@@ -410,10 +491,37 @@ MSG = {
     'lake': ('This writes to a protected folder (protected_dirs in config), which is read-only unless ' + USER +
              ' says otherwise. Prove it on a scratch copy first. For additive backups, use a literal timestamp '
              'in the filename; an unknown basename cannot be verified as a safe snapshot.'),
+    'hardlink': ('This file has %d hard links, so a protected folder (protected_dirs in config) may hold the same '
+                 'file under another name, and this write would change it there too. Write a copy and move it over '
+                 'the name instead (cp FILE FILE.new, change FILE.new, mv FILE.new FILE).'),
+    'hardlink_source': ('A hard link to a file in a protected folder (protected_dirs in config) is that file under a '
+                        'new name, so a later write through the link changes the protected file. Copy it instead '
+                        '(cp without -l, or a symlink if it only needs to be read).'),
+    'unplaced': ('The guard cannot tell where "%s" points (%s), so whether this command writes into a protected '
+                 'folder (protected_dirs in config) cannot be checked; it is denied. Write that target as a literal '
+                 'path: absolute, or relative after a cd to a literal folder. The guard does read $HOME, $TMPDIR, '
+                 '$PWD and $(pwd), cd "$(mktemp -d)", cd "$(git rev-parse --show-toplevel)", and a variable set from '
+                 '$(mktemp ...) or $(git rev-parse --show-toplevel) right before && (d=$(mktemp -d) && ... "$d/x").'),
+    'writer_unknown': ('This command writes files the guard cannot name (%s), so whether it writes into a protected '
+                       'folder (protected_dirs in config) cannot be checked; it is denied. Name the input and the '
+                       'target folder on the command line (a patch file, -C/-d <folder>, -o <file>), outside the '
+                       'protected folders.'),
+    'tar_unlisted': ('tar extracts the members of an archive the guard cannot list (%s: a pipe or stdin, a file that '
+                     'is not there yet, or a format Python cannot read), so whether one lands in a protected folder '
+                     '(protected_dirs in config) cannot be checked; it is denied. Save the archive to a file in its own '
+                     'command first, then extract that file by name: tar -xf <file> -C <folder>.'),
     'apply': ('Do not apply learning-loop proposals yourself. Leave them in ' + PROPOSALS + ' for ' + USER_S +
               ' review and tell ' + USER + ' how many are waiting.'),
     'gated': ('Claude Code asks you before spawning this subagent because %s is gated in local/config.json '
               '(gated_models). Say yes only if the task needs that model; take it out of gated_models to stop the prompt.'),
+    'agent_unknown': ('Claude Code asks you before spawning this subagent because no definition of %r was found (the '
+                      'managed, project, user, plugin and kit agent folders, subfolders included, and the built-in '
+                      'agents), so the model it runs on is unknown and may be gated in local/config.json '
+                      '(gated_models). Say yes only if you know which model it uses.'),
+    'agent_unreadable': ('Claude Code asks you before spawning this subagent because the frontmatter of a definition '
+                         'of %r cannot be read (not UTF-8, no closing ---, or a line that is not a key: value), so the '
+                         'model it runs on is unknown and may be gated in local/config.json (gated_models). Say yes '
+                         'only if you know which model it uses, or fix the file.'),
     'supabase': ('Supabase project %s is protected%s. Schema changes go only through the repo\'s scripts/deploy. '
                  'If the repo has no scripts/deploy yet, say so and stop.'),
 }
@@ -680,7 +788,12 @@ def shell_keyword(word, choices=KEYWORDS):
 
 
 def shell_assignment(word):
-    return ASSIGN.match(word) and getattr(word, 'assignment', None) is True
+    return (ASSIGN.match(word) or APPEND.match(word)) and getattr(word, 'assignment', None) is True
+
+
+def assignment_name(word):
+    """The variable an assignment word NAME=value or NAME+=value sets."""
+    return word.split('=', 1)[0].rstrip('+')
 
 
 def tokens_of(text):
@@ -690,10 +803,28 @@ def tokens_of(text):
         lex.whitespace_split = True
         lex.commenters = ''
         tokens = [ShellToken(word) for word in lex]
+        if any(len(operator_parts(t)) > 1 for t in tokens):
+            tokens = split_operator_runs(text, tokens)
         note_quoting(text, tokens, record_marks=False)
         return tokens
     except ValueError:
         return []  # unbalanced quotes: bash refuses to run it, so there is nothing to judge
+
+
+def split_operator_runs(text, tokens):
+    """shlex returns a run of operator characters as one word, so `true;>f` holds the word `;>`. Split each unquoted run
+    into the operators bash reads there (operator_parts), so the redirection behind a list, pipe or subshell operator
+    is a redirection. When the words of the text do not match the tokenizer's, quoting is unknown and every word is
+    syntax (note_quoting), so every run is split."""
+    words, _ = shell_words(text, split=False)
+    known = [w[0] for w in words] == tokens
+    out = []
+    for k, token in enumerate(tokens):
+        if not known or words[k][7]:
+            out.extend(ShellToken(part) for part in operator_parts(token))
+        else:
+            out.append(token)
+    return out
 
 
 def note_quoting(text, tokens, record_marks=True):
@@ -701,13 +832,41 @@ def note_quoting(text, tokens, record_marks=True):
     single-quoted or escaped ('active'), one that is not quoted at all ('unquoted'), or an unquoted brace expansion
     ('braced'). Keep quoting per token occurrence as well, so quoted reserved words never open or close shell scopes.
     When its words do not match the tokenizer's, every word counts as all three and keyword identity stays unknown."""
+    words, descriptors = shell_words(text)
+    marks = STATE['marks']
+    if [w[0] for w in words] != tokens:
+        if record_marks:
+            for k in marks:
+                marks[k].update(tokens)
+        return
+    for index, (token, (word, active, unquoted, bare, quoted, assignment, sites, _)) in enumerate(zip(tokens, words)):
+        token.quoted = quoted
+        token.assignment = assignment
+        token.expansion_sites = frozenset(sites)
+        token.unquoted_expansion = unquoted
+        token.unquoted_pattern = bool(GLOB.search(bare) or ('{' in bare and (',' in bare or '..' in bare)))
+        token.redirect_descriptor = index in descriptors
+        if not record_marks:
+            continue
+        if active:
+            marks['active'].add(word)
+        if unquoted:
+            marks['unquoted'].add(word)
+        if '{' in bare and (',' in bare or '..' in bare):
+            marks['braced'].add(word)
+
+
+def shell_words(text, split=True):
+    """The words of text as bash splits them, each [decoded, active, unquoted, bare, quoted, NAME=, sites, operator run],
+    and the indexes of the words that are the descriptor of the redirection right behind them (2>, {fd}>). An unquoted
+    run of operator characters is one word, or with split its operators (operator_parts)."""
     words, cur, i, n, descriptors = [], None, 0, len(text), set()
     while i < n:
         c = text[i]
         i += 1
         if c in SHELL_WHITESPACE or c in ';&|()<>':
             if cur is not None:
-                if c in '<>' and cur[0].isdigit() and not cur[4]:
+                if c in '<>' and descriptor_word(cur[0]) and not cur[4]:
                     descriptors.add(len(words))
                 words.append(cur)
             cur = None
@@ -715,10 +874,11 @@ def note_quoting(text, tokens, record_marks=True):
                 start = i - 1
                 while i < n and text[i] in ';&|()<>':
                     i += 1
-                words.append([text[start:i], False, False, '', False, False, set()])
+                for part in operator_parts(text[start:i]) if split else [text[start:i]]:
+                    words.append([part, False, False, '', False, False, set(), True])
             continue
         if cur is None:
-            cur = ['', False, False, '', False, False, set()]  # decoded, active, unquoted, bare, quoted, NAME=, sites
+            cur = ['', False, False, '', False, False, set(), False]  # decoded, active, unquoted, bare, quoted, NAME=, sites, run
         if c == '\\' and i < n:
             cur[4] = True
             cur[0] += text[i]
@@ -743,7 +903,7 @@ def note_quoting(text, tokens, record_marks=True):
                 i += 1
             i += 1
         else:
-            if c == '=' and not cur[4] and ASSIGN.match(cur[0] + '='):
+            if c == '=' and not cur[4] and (ASSIGN.match(cur[0] + '=') or APPEND.match(cur[0] + '=')):
                 cur[5] = True
             if c in '$`':
                 cur[1] = cur[2] = True
@@ -752,27 +912,7 @@ def note_quoting(text, tokens, record_marks=True):
             cur[3] += c
     if cur is not None:
         words.append(cur)
-    marks = STATE['marks']
-    if [w[0] for w in words] != tokens:
-        if record_marks:
-            for k in marks:
-                marks[k].update(tokens)
-        return
-    for index, (token, (word, active, unquoted, bare, quoted, assignment, sites)) in enumerate(zip(tokens, words)):
-        token.quoted = quoted
-        token.assignment = assignment
-        token.expansion_sites = frozenset(sites)
-        token.unquoted_expansion = unquoted
-        token.unquoted_pattern = bool(GLOB.search(bare) or ('{' in bare and (',' in bare or '..' in bare)))
-        token.redirect_descriptor = index in descriptors
-        if not record_marks:
-            continue
-        if active:
-            marks['active'].add(word)
-        if unquoted:
-            marks['unquoted'].add(word)
-        if '{' in bare and (',' in bare or '..' in bare):
-            marks['braced'].add(word)
+    return words, descriptors
 
 
 
@@ -1029,12 +1169,78 @@ def flag_parts(args, value_opts=(), value_letters=''):
     return short, long_, pos
 
 
-def split_redirects(args):
-    """(operands, [(operator, target)]) with redirections such as < file, <<EOF markers and <<< string taken out."""
-    operators = {'<', '>', '>>', '>|', '&>', '&>>', '<>', '<<', '<<-', '<<<', '>&', '<&'}
+REDIRECT_OPERATORS = {'<', '>', '>>', '>|', '&>', '&>>', '<>', '<<', '<<-', '<<<', '>&', '<&'}
+CONTROL_OPERATORS = {'&&', '||', ';;&', ';;', ';&', '|&', ';', '&', '|', '(', ')'}
+SHELL_OPERATORS = sorted(CONTROL_OPERATORS | REDIRECT_OPERATORS, key=lambda op: (-len(op), op))
+NAMED_DESCRIPTOR = re.compile(r'\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\[\]]+\])?\}')  # bash's {name} or {name[i]}
 
+
+def descriptor_word(word):
+    """The descriptor written in front of a redirection: a number (2>), or bash's {name}, for which the redirection
+    opens a new descriptor and stores its number in that variable ({fd}>file, {fd}>&-, {in}<file)."""
+    return word.isdigit() or bool(NAMED_DESCRIPTOR.fullmatch(word))
+
+
+def operator_parts(run):
+    """A run of operator characters as bash reads it: the longest operator at each point. A run of control operators
+    with redirection operators glued behind it (`;>`, `&&<`, `|>`, `(>`, `;<<<`) is the control run and then each
+    redirection, every one its own word; any other run (one redirection, control operators only, a control operator
+    after a redirection) stays the one word it was."""
+    if run in REDIRECT_OPERATORS or not ('<' in run or '>' in run):
+        return [run]
+    parts, i = [], 0
+    while i < len(run):
+        op = next((o for o in SHELL_OPERATORS if run.startswith(o, i)), None)
+        if op is None:
+            return [run]
+        parts.append(op)
+        i += len(op)
+    k = 0
+    while k < len(parts) and parts[k] in CONTROL_OPERATORS:
+        k += 1
+    if not k or any(p in CONTROL_OPERATORS for p in parts[k:]):
+        return [run]
+    return [''.join(parts[:k])] + parts[k:]
+
+
+def redirects_last(cmd):
+    """A simple command with every redirection moved behind its words, in their own order. bash takes a redirection
+    out of the word list wherever it stands and applies them left to right, so `2>/dev/null git reset --hard` is
+    `git reset --hard 2>/dev/null`: the command word is the first word that is not a redirection (nor its target or
+    the descriptor in front of it, a number or bash's {name}). The tokens themselves are kept, quoting and provenance
+    included."""
     def syntax(word):
         return getattr(getattr(word, 'source_operand', word), 'quoted', False) is not True
+
+    def operator(word):
+        return word in REDIRECT_OPERATORS and syntax(word)
+
+    words, redirs, k = [], [], 0
+    while k < len(cmd):
+        a = cmd[k]
+        if operator(a):
+            redirs.extend(cmd[k:k + 2])
+            k += 2
+        elif (descriptor_word(a) and syntax(a) and getattr(getattr(a, 'source_operand', a), 'redirect_descriptor', False)
+              and k + 1 < len(cmd) and operator(cmd[k + 1])):
+            redirs.extend(cmd[k:k + 3])
+            k += 3
+        else:
+            words.append(a)
+            k += 1
+    return words + redirs if redirs else list(cmd)
+
+
+def split_redirects(args, source_only=False):
+    """(operands, [(operator, target)]) with redirections such as < file, <<EOF markers and <<< string taken out. With
+    source_only, of already expanded words, only a redirection the command line itself wrote is taken out: a word whose
+    value only looks like an operator ($X holding <) is an operand, as bash reads it (it finds redirections before it
+    expands anything)."""
+    operators = REDIRECT_OPERATORS
+
+    def syntax(word):
+        source = getattr(word, 'source_operand', word)
+        return getattr(source, 'quoted', False) is not True and (not source_only or str(source) == str(word))
 
     def operator(word):
         return word in operators and syntax(word)
@@ -1045,9 +1251,9 @@ def split_redirects(args):
         if operator(a):
             redirs.append((a, args[k + 1] if k + 1 < len(args) else ''))
             k += 2
-        elif (a.isdigit() and syntax(a) and getattr(getattr(a, 'source_operand', a), 'redirect_descriptor', False)
+        elif (descriptor_word(a) and syntax(a) and getattr(getattr(a, 'source_operand', a), 'redirect_descriptor', False)
               and k + 1 < len(args) and operator(args[k + 1])):
-            k += 1  # the 2 of 2>/dev/null
+            k += 1  # the 2 of 2>/dev/null, the {fd} of {fd}>/dev/null
         else:
             plain.append(a)
             k += 1
@@ -1725,11 +1931,16 @@ def stage_sweeps(specs, where, tree=None):
 
 
 def known_variable(name):
+    """A variable's value: set earlier in the script, else HOME and TMPDIR from the hook's own environment (no passwd
+    fallback when HOME is unset) and PWD as the working folder the guard tracks through cd; None when unknown."""
     if name in STATE['vars']:
         return STATE['vars'][name]
-    if (name == 'HOME' and name not in STATE['unknown'] and '*' not in STATE['restricted']
-            and name not in STATE['pinherit']):
-        return os.environ.get('HOME')  # no passwd fallback when the original shell's HOME was unset
+    if name in STATE['unknown'] or '*' in STATE['restricted'] or name in STATE['pinherit']:
+        return None
+    if name in ('HOME', 'TMPDIR'):
+        return os.environ.get(name)
+    if name == 'PWD':
+        return STATE['cwd']
     return None
 
 
@@ -1747,16 +1958,155 @@ def unresolved_path(value, source):
     return True
 
 
+def computed_marks(token):
+    """{marker: output} for the command substitutions in token whose output the guard computes ($(pwd))."""
+    marks = getattr(token, 'substitution_map', None) or {}
+    out = {}
+    for marker, body in marks.items():
+        value = substitution_value(body)
+        if value is not None:
+            out[marker] = value
+    return out
+
+
 def unknown_expansion(token):
     """An active expansion with no known value; a literal dollar in a known value is never expanded again."""
-    if getattr(token, 'substitution_scripts', ()):
+    scripts = getattr(token, 'substitution_scripts', ())
+    computed = computed_marks(token) if scripts else {}
+    if scripts and len(computed) < len(scripts):
         return True
     sites = getattr(token, 'expansion_sites', None)
     if sites is None:
         return bool(re.search(r'[$`]', token))
     refs = [m for m in STRICT_REF.finditer(token) if m.start() in sites]
     return bool(sites - {m.start() for m in refs}) or any(
-        known_variable(m.group(1) or m.group(2)) is None for m in refs)
+        (m.group(1) or m.group(2)) not in computed and known_variable(m.group(1) or m.group(2)) is None for m in refs)
+
+
+SIMPLE_BODY = re.compile(r'^[\w \t./:=+@,%-]*$')
+
+
+def substitution_value(body, places=False):
+    """What a command substitution prints when the guard can tell without running anything: $(pwd) (the tracked
+    folder) anywhere; with places (a cd operand, or an assignment right before &&, where the empty output of a failure
+    is accounted for), $(mktemp ...) and $(git rev-parse --show-toplevel) too. None otherwise, or when a function the
+    script defines, or a changed PATH, could stand in for the program."""
+    if not SIMPLE_BODY.match(body or '') or STATE.get('functions_defined'):
+        return None
+    words = body.split()
+    if words in (['pwd'], ['pwd', '-L']):
+        return STATE['cwd']
+    if words == ['pwd', '-P']:
+        return os.path.realpath(STATE['cwd']) if STATE['cwd'] is not None else None
+    if not places or 'PATH' in STATE['vars'] or 'PATH' in STATE['unknown'] or 'PATH' in STATE['penv']:
+        return None
+    if words[:1] == ['mktemp']:
+        return mktemp_value(words[1:])
+    if words == ['git', 'rev-parse', '--show-toplevel']:
+        return toplevel_value()
+    return None
+
+
+def tmpdir_value():
+    """TMPDIR as mktemp sees it: the hook's own environment, unless the script sets or may have changed it (None)."""
+    if 'TMPDIR' in STATE['vars'] or 'TMPDIR' in STATE['unknown'] or 'TMPDIR' in STATE['penv'] or \
+            '*' in STATE['restricted']:
+        return None
+    return os.environ.get('TMPDIR') or ''
+
+
+def mktemp_value(words):
+    """The path `mktemp [-d] [-q] [-u] [-t] [-p DIR|--tmpdir[=DIR]] [--suffix=S] [TEMPLATE]` prints, its random part
+    left as the template's X's; None for another form. Without a template, or with -t, -p or --tmpdir, it is made in
+    DIR, else $TMPDIR, else /tmp (GNU and BSD alike); a template without them is relative to the current folder."""
+    template, folder, in_tmp, suffix, k = None, None, False, '', 0
+    while k < len(words):
+        w = words[k]
+        if w in ('--directory', '--quiet', '--dry-run'):
+            pass
+        elif w == '--tmpdir' or w.startswith('--tmpdir='):
+            in_tmp, folder = True, (w.split('=', 1)[1] or None) if '=' in w else folder
+        elif w.startswith('--suffix='):
+            suffix = w.split('=', 1)[1]
+        elif w.startswith('-') and len(w) > 1 and not w.startswith('--'):
+            for n, ch in enumerate(w[1:], 1):
+                if ch == 't':
+                    in_tmp = True
+                elif ch == 'p':
+                    folder = w[n + 1:] or (words[k + 1] if k + 1 < len(words) else '')
+                    k += not w[n + 1:]
+                    in_tmp = True
+                    break
+                elif ch not in 'dqu':
+                    return None
+        elif template is None and not w.startswith('-'):
+            template = w
+        else:
+            return None
+        k += 1
+    if '$' in (template or '') + (folder or '') + suffix or '/' in suffix:
+        return None
+    if template and '/' in template:
+        if in_tmp:
+            return None
+        base, name = os.path.split(template)
+        base = base if os.path.isabs(os.path.expanduser(base)) else (
+            os.path.join(STATE['cwd'], base) if STATE['cwd'] is not None else None)
+    elif template and not in_tmp:
+        base, name = STATE['cwd'], template
+    else:
+        tmp = tmpdir_value()
+        if tmp is None or (folder and tmp and os.path.normpath(folder) != os.path.normpath(tmp)):
+            return None  # GNU -t prefers $TMPDIR to -p's folder, BSD and GNU -p the folder: only one value is sure
+        base, name = folder or tmp or '/tmp', template or 'tmp.XXXXXXXXXX'
+        if not os.path.isabs(os.path.expanduser(base)):
+            base = os.path.join(STATE['cwd'], base) if STATE['cwd'] is not None else None
+    if base is None or not name:
+        return None
+    pattern = re.sub(r'X+$', lambda m: '?' * len(m.group(0)), name + 'X' * (3 * ('X' not in name)))
+    if any(len(parts) == 1 and fnmatch.fnmatchcase(_fold(pattern), parts[0]) for parts in PROTECTED.names):
+        return None  # its random part could spell a protected name
+    return os.path.join(os.path.expanduser(base), name + suffix)
+
+
+def toplevel_value():
+    """What `git rev-parse --show-toplevel` prints in the tracked folder, found on disk as git finds it ('' when no
+    repository holds it: git prints nothing); None when the folder is unknown or a variable or core.worktree could
+    move it."""
+    where = STATE['cwd']
+    if where is None:
+        return None
+    for name in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_CEILING_DIRECTORIES', 'GIT_DISCOVERY_ACROSS_FILESYSTEM',
+                 'GIT_COMMON_DIR'):
+        if name in STATE['penv'] or name in STATE['vars'] or name in STATE['unknown'] or os.environ.get(name):
+            return None
+    here = os.path.realpath(where)
+    while True:
+        dot = os.path.join(here, '.git')
+        if os.path.isdir(dot):
+            try:
+                with open(os.path.join(dot, 'config'), encoding='utf-8', errors='replace') as fh:
+                    text = fh.read(1 << 16)
+            except OSError:
+                text = ''
+            return None if re.search(r'(?im)^\s*worktree\s*=', text) else here
+        if os.path.isfile(dot):
+            return here
+        up = os.path.dirname(here)
+        if up == here:
+            return ''
+        here = up
+
+
+def placed_substitution(token):
+    """The output of the one command substitution token consists of, when the guard computes it for a cd operand or an
+    assignment right before && (substitution_value with places); None otherwise."""
+    source = getattr(token, 'source_operand', token)
+    m = re.fullmatch(r'(?:[A-Za-z_][A-Za-z0-9_]*=)?\$\{(__agent_core_substitution_\d+)\}', str(source))
+    marks = getattr(source, 'substitution_map', None) or {}
+    if not m or m.group(1) not in marks:
+        return None
+    return substitution_value(marks[m.group(1)], places=True)
 
 
 
@@ -1850,6 +2200,9 @@ def prefix_env(toks):
     strip_prefix(toks, assignments=assignments)
     for t in assignments:
         k, v = expand(t).split('=', 1)
+        if k.endswith('+'):  # NAME+=value appends to a value the guard does not follow
+            env[k[:-1]] = '$' + k[:-1]
+            continue
         env[k] = '$' + k if k.startswith('GIT_CONFIG') and unknown_expansion(t) else v
     prefix = toks[:len(toks) - len(strip_prefix(toks))]
     for k, token in enumerate(prefix):
@@ -2030,7 +2383,7 @@ def raw_words(args, rest, ref):
 
 
 def git_decision(args):
-    args, _ = split_redirects(args)
+    args, git_redirs = split_redirects(args)
     STATE['raw'], _ = split_redirects(STATE['raw'])
     head = git_head(args)
     if not head:
@@ -2044,6 +2397,12 @@ def git_decision(args):
         owner = lane_owner(where)
         if owner and owner != (os.environ.get('AGENT_CORE_TOOL') or 'claude'):
             return 'deny', MSG['lane']
+    if sub == 'apply' and PROTECTED.active():
+        known = STATE['cwd'] is not None or any(
+            a == '-C' and k + 1 < len(args) and os.path.isabs(os.path.expanduser(args[k + 1])) for k, a in enumerate(args))
+        decision = git_apply_decision(rest, where, tree, git_redirs, known)
+        if decision:
+            return decision
     if sub in ('add', 'stage'):
         if STATE['xargs']:
             return 'deny', MSG['stage']  # xargs appends or replaces paths the guard has not seen
@@ -2223,6 +2582,28 @@ def _in_project(folder):
     return False
 
 
+def own_temp_roots():
+    """The temp folder this hook runs with (the first of TMPDIR, TEMP, TMP that is set, as Python's tempfile picks it;
+    read from the environment, so nothing is written to find it), as written and resolved. Empty when it does not
+    exist or is /, the home folder or a folder above it, projects_root or a folder above it, inside a project, or in a
+    protected folder: a temp setting must never make real work disposable."""
+    own = next((os.environ[n] for n in ('TMPDIR', 'TEMP', 'TMP') if os.environ.get(n)), '')
+    own = os.path.abspath(os.path.expanduser(own)) if own else ''
+    real = os.path.realpath(own) if own and os.path.isdir(own) else ''
+    keep = [os.path.realpath(os.path.expanduser(str(top))) for top in (common.HOME, common.config().get('projects_root'))
+            if top]
+    if (not real or real == '/' or any(k == real or k.startswith(real.rstrip('/') + '/') for k in keep)
+            or _in_project(real) or PROTECTED.hit(operand_value(real, real))):
+        return ()
+    return tuple(dict.fromkeys((own, real)))
+
+
+try:
+    TEMP_ROOTS = SYSTEM_TEMP_ROOTS + tuple(r for r in own_temp_roots() if r not in SYSTEM_TEMP_ROOTS)
+except Exception:  # the system roots alone: an odd environment must not stop the guard from loading
+    TEMP_ROOTS = SYSTEM_TEMP_ROOTS
+
+
 def disposable(target):
     """True for a target `rm -r` may delete without the trash: a fresh mktemp, a path under temp, a build folder.
     A target with .. segments, or with a variable or substitution other than a bare $TMPDIR/..., never is."""
@@ -2308,8 +2689,9 @@ def rm_decision(args):
     if whole and not PROTECTED.hit(here, ancestor=True) and not any(
             PROTECTED.hit(t, ancestor=True) for t in targets if not GLOB.search(t)):
         return 'deny', MSG['rm_cwd']
-    if any(PROTECTED.hit(t, ancestor=recursive) for t in targets):
-        return 'deny', MSG['lake']
+    got = first_hit(PROTECTED.hit(t, ancestor=recursive) for t in targets)
+    if got:
+        return lake_deny(got)
     if recoverable_files(targets):
         return 'deny', MSG['rm']
     if whole:
@@ -2346,7 +2728,7 @@ def destination(args, value_letters):
 
 def inplace_files(prog, args):
     """The files sed -i / perl -i would rewrite: positionals after the script, not the script itself."""
-    if prog == 'sed':
+    if prog in SED_NAMES:
         return [args[k] for k in sed_arguments(args)[3]]
     files, script_seen, k = [], False, 0
     while k < len(args):
@@ -2529,9 +2911,10 @@ def opaque_sql_operands(prog, args):
 
 
 def sql_decision(prog, args):
-    if prog in ('sqlite3', 'duckdb') and any(PROTECTED.hit(m.group(1)) and not PROTECTED.backup(m.group(1))
-            for a in args for m in DB_DUMP_TO.finditer(a)):
-        return 'deny', MSG['lake']
+    got = first_hit(PROTECTED.hit(m.group(1)) for a in args for m in DB_DUMP_TO.finditer(a)
+                    if not PROTECTED.backup(m.group(1))) if prog in ('sqlite3', 'duckdb') else False
+    if got:
+        return lake_deny(got)
     if opaque_sql_operands(prog, args):
         return 'deny', MSG['sql']
     if not any(DESTRUCTIVE_SQL.search(t) for t in sql_texts(args)):
@@ -2573,8 +2956,10 @@ def supabase_decision(args):
 
 def expand(tok):
     sites = getattr(tok, 'expansion_sites', None)
+    computed = computed_marks(tok) if getattr(tok, 'substitution_scripts', ()) else {}
+
     def value(match):
-        known = known_variable(match.group(1))
+        known = computed[match.group(1)] if match.group(1) in computed else known_variable(match.group(1))
         return match.group(0) if known is None else known
     return VAR_REF.sub(lambda m: value(m) if sites is None or m.start() in sites else m.group(0), tok)
 
@@ -2791,6 +3176,14 @@ def change_dir(args):
     """Track cd/pushd. The folder becomes unknown (None) for cd -, $VAR, a glob, ~user, a relative path from an unknown
     folder, and a folder that does not exist unless && makes sure the rest only runs after a good cd."""
     target = next((a for a in args if a == '-' or not a.startswith('-')), None)
+    computed = placed_substitution(target) if target is not None else None
+    if computed is not None:
+        old = STATE['cwd']
+        if old is None or computed in ('', old):
+            set_cwd(old)  # git found no repository (it prints nothing, and cd "" stays), or $(pwd)
+        else:
+            set_cwd(None, (old, os.path.normpath(computed)))  # a failure prints nothing, and cd "" stays put
+        return
     if target is None:
         target = known_variable('HOME')
     if target is None or target == '-' or GLOB.search(target) or '$' in target or '`' in target or re.match(r'^~[^/]', target):
@@ -3039,6 +3432,9 @@ def builtin_assignments(toks):
                         names += [arg[n + 2:]] if arg[n + 2:] else args[k + 1:k + 2]
                     break
         names = names or ['REPLY']
+    elif prog in ('mapfile', 'readarray'):
+        _, _, names = flag_parts(args, value_opts={'-d', '-n', '-O', '-s', '-u', '-C', '-c'}, value_letters='dnOsuCc')
+        names = names[-1:] or ['MAPFILE']
     elif prog == 'unset':
         short, _, names = flag_parts(args)
         if 'f' in short and 'v' not in short:
@@ -3056,6 +3452,17 @@ def builtin_assignments(toks):
 def invalidate_variable(name):
     STATE['vars'].pop(name, None)
     STATE['unknown'].add(name)  # absence must not make unknown git config look like an unset/default value
+
+
+def forget_variables():
+    """A command that can set any variable (. or source of a file, from /dev/stdin too; eval of text the guard cannot
+    read): every value the guard knew, HOME and TMPDIR from the hook's own environment included, is unknown from here,
+    and so is every later one (the file can make a name readonly or a reference); a function it defines, or a PATH it
+    changes, can stand in for mktemp, pwd or git."""
+    STATE['unknown'].update(STATE['vars'])
+    STATE['vars'].clear()
+    STATE['restricted'].add('*')
+    STATE['functions_defined'] = True
 
 
 
@@ -3106,8 +3513,8 @@ def analyze(toks, depth, raw=None, mutations=None):
                 if op in ('>&', '<&') and re.fullmatch(r'(?:\d+-?|-)', source):
                     continue
                 value = operand_value(expand(source), source)
-                if redirect_writes(op, value) and PROTECTED.hit(value):
-                    return 'deny', MSG['lake']
+                if redirect_writes(op, value) and PROTECTED.write_deny(value):
+                    return PROTECTED.write_deny(value)
                 path = Protected._absolute(value, literal=not value.path_uncertain)
                 rebased = operand_value(path if path is not None else value, value)
                 rebased.path_uncertain = value.path_uncertain or path is None
@@ -3131,12 +3538,21 @@ def analyze_command(toks, depth, raw=None, mutations=None):
     toks = strip_reserved_time(toks)
     plain, redirs = split_redirects(toks)
     for op, target in redirs:
-        if redirect_writes(op, target) and PROTECTED.hit(operand_value(expand(target), target)):
-            return 'deny', MSG['lake']
+        decision = PROTECTED.write_deny(operand_value(expand(target), target)) if redirect_writes(op, target) else None
+        if decision:
+            return decision
     assigns = [t for t in plain if shell_assignment(t)]
     if assigns and len(assigns) == len(plain):
         for t in assigns:
             k, v = expand(t).split('=', 1)
+            if k.endswith('+'):  # NAME+=value: the guard does not follow the appended value
+                invalidate_variable(k[:-1])
+                continue
+            computed = placed_substitution(t) if STATE['sep'] == '&&' else None
+            if computed:  # the && after it runs only when the substitution succeeded
+                set_variable(k, computed, False)
+                STATE.setdefault('chain_names', set()).add(k)
+                continue
             set_variable(k, v, unknown_expansion(t))
         return None
     STATE['penv'] = dict(STATE['pinherit'], **prefix_env(toks))
@@ -3157,11 +3573,11 @@ def analyze_command(toks, depth, raw=None, mutations=None):
     if not toks:
         return None
     for k, t in enumerate(toks[:-1]):  # before the early returns below: export -p > file still writes the file
-        if t in REDIRECTS and PROTECTED.hit(toks[k + 1]):
-            return 'deny', MSG['lake']
+        if t in REDIRECTS and PROTECTED.write_deny(toks[k + 1]):
+            return PROTECTED.write_deny(toks[k + 1])
     if toks[0] in ('export', 'declare', 'typeset', 'local', 'readonly'):
         unknown_inputs = [unknown_expansion(t) for t in stripped]  # every argument expanded before this builtin ran
-        if any(unknown_inputs[i] and not ASSIGN.match(t) for i, t in enumerate(stripped[1:], 1)):
+        if any(unknown_inputs[i] and not (ASSIGN.match(t) or APPEND.match(t)) for i, t in enumerate(stripped[1:], 1)):
             return 'deny', MSG['deep']  # an opaque selector can become any variable name or NAME=value assignment
         short, longs, named = flag_parts(toks[1:])
         safe_flags = {'export': {'n'}, 'readonly': set(), 'declare': {'r', 'x'}, 'typeset': {'r', 'x'}}
@@ -3172,14 +3588,16 @@ def analyze_command(toks, depth, raw=None, mutations=None):
             STATE['vars'].clear()
             STATE['restricted'].add('*')  # unsupported attributes/selection can invalidate scalar assignment assumptions
         for i, t in enumerate(toks[1:], 1):
-            if ASSIGN.match(t):
+            if APPEND.match(t):
+                invalidate_variable(assignment_name(t))  # export NAME+=value: an appended value is not followed
+            elif ASSIGN.match(t):
                 k, v = t.split('=', 1)
                 set_variable(k, v, unknown_inputs[i])  # the argument has already undergone its one shell expansion
         if toks[0] == 'export' and 'n' in short and any(n.split('=', 1)[0] == 'HOME' for n in named):
             invalidate_variable('HOME')  # a child shell may no longer inherit the tool's HOME
         if 'f' not in short and (toks[0] == 'readonly' or (toks[0] != 'export' and 'r' in short)):
-            STATE['restricted'].update(n.split('=', 1)[0] for n in named
-                                       if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*(?:=.*)?', n))
+            STATE['restricted'].update(assignment_name(n) for n in named
+                                       if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*(?:\+?=.*)?', n, re.S))
         return None
     if toks[0] in ('cd', 'pushd'):
         change_dir(toks[1:])
@@ -3191,7 +3609,12 @@ def analyze_command(toks, depth, raw=None, mutations=None):
     if prog in SHELLS:
         return nested(shell_decision, args, depth)
     if prog == 'eval':
-        return nested(check_script, ' '.join(args), depth + 1, mutations)
+        decision = nested(check_script, ' '.join(args), depth + 1, mutations)
+        if not decision and any(unknown_expansion(t) for t in stripped[1:]):
+            forget_variables()  # text the guard could not read ran in this shell
+        return decision
+    if prog in ('.', 'source'):
+        forget_variables()  # the file runs in this shell: it can set any variable
     if prog == 'xargs':
         k, files = 0, []
         while k < len(args) and args[k].startswith('-'):
@@ -3273,33 +3696,89 @@ def analyze_command(toks, depth, raw=None, mutations=None):
         sources = [x for x in p if x != dest]
         if any(is_worktree(x) for x in sources):
             return 'deny', MSG['mv_wt']
-        if any(PROTECTED.hit(x, ancestor=True) for x in sources) or (dest and PROTECTED.hit(dest)):
-            return 'deny', MSG['lake']
+        got = first_hit([PROTECTED.hit(x, ancestor=True) for x in sources] + [PROTECTED.hit(dest) if dest else False])
+        if got:
+            return lake_deny(got)
         return move_decision(dest, sources, depth)
+    if prog in ('cp', 'rsync', 'ditto', 'install', 'scp', 'ln', 'link'):
+        args = split_redirects(args, source_only=True)[0]  # a redirection is no operand, wherever it stands
     if prog in ('cp', 'rsync', 'ditto', 'install', 'scp'):
-        dest, p = destination(args, 'te' if prog == 'rsync' else ('PioFclSJ' if prog == 'scp' else 't'))
-        if prog != 'scp' and dest and PROTECTED.hit(dest):
-            return 'deny', MSG['lake']
+        dest, p = destination(args, {'rsync': 'BeT@fM', 'scp': 'PioFclSJ', 'install': 'gmoSt'}.get(prog, 't'))
+        got = PROTECTED.hit(dest) if dest and (prog != 'scp' or not re.match(r'^[^/]*:', dest)) else False
+        if got:
+            return lake_deny(got)  # scp: only a local destination (no host: before its first slash) is written here
+        if prog == 'rsync':
+            for target in rsync_targets(args):
+                token = target if isinstance(target, ExpandedOperand) else operand_value(target, target)
+                got = PROTECTED.hit(token, ancestor=getattr(token, 'ancestor', False))
+                if got:
+                    return lake_deny(got)
+        if prog == 'install':
+            values, flags, operands = gnu_options(args, 'gmoSt', INSTALL_VALUES, INSTALL_FLAGS)
+            got = first_hit(PROTECTED.hit(x) for x in operands) if flags & {'-d', '--directory'} else False
+            if got:
+                return lake_deny(got)  # install -d creates every operand as a folder
+        short, longs, _ = flag_parts(args, value_opts={'-t', '--target-directory', '-S', '--suffix'}, value_letters='tS')
+        got = first_hit(PROTECTED.hit(x) for x in p if x != dest) if prog == 'cp' and (
+            'l' in short or '--link' in longs) else False
+        if got:
+            return ('deny', MSG['hardlink_source']) if got is True else lake_deny(got)
+        if prog == 'cp' and dest and not (short & {'l', 's'} or longs & {'--link', '--symbolic-link',
+                                                                      '--remove-destination'}):
+            written = [dest] if not os.path.isdir(resolve(dest)) else [
+                operand_value(os.path.join(dest, os.path.basename(x.rstrip('/'))), x) for x in p if x != dest]
+            for target in written:  # cp writes over an existing file in place (install and rsync replace it)
+                links = PROTECTED.linked(target)
+                if links:
+                    return 'deny', MSG['hardlink'] % links
         if any(env_hit(x) for x in p if x != dest):
             return 'deny', MSG['env']
         return None
+    if prog in SHELL_WRITERS and PROTECTED.active():
+        decision = writer_decision(prog, args)
+        if decision:
+            return decision
     if prog in LAKE_WRITERS:
-        return ('deny', MSG['lake']) if any(PROTECTED.hit(a) for a in args if not a.startswith('-')) else None
-    if prog == 'ln':
-        p = flag_parts(args, value_opts={'-t', '--target-directory', '-S', '--suffix'}, value_letters='tS')[2]
-        dest = next((args[k + 1] for k, a in enumerate(args[:-1]) if a == '-t'), p[-1] if len(p) >= 2 else None)
-        return ('deny', MSG['lake']) if dest and PROTECTED.hit(dest) else None
-    if prog in ('sed', 'perl') and any(a.startswith('-i') or (prog == 'perl' and a.startswith('-p') and 'i' in a)
-                                       for a in args):
-        if any(PROTECTED.hit(f) for f in inplace_files(prog, args)):
-            return 'deny', MSG['lake']
+        got = first_hit(PROTECTED.hit(a) for a in args if not a.startswith('-'))
+        if got:
+            return lake_deny(got)
+        links = max([PROTECTED.linked(a) for a in args if not a.startswith('-')] or [0]) \
+            if prog in ('tee', 'truncate', 'chmod', 'chown', 'touch', 'shred') else 0
+        return ('deny', MSG['hardlink'] % links) if links else None
+    if prog in ('ln', 'link'):
+        if prog == 'ln':
+            values, flags, operands = gnu_options(args, 'St', ('--target-directory', '--suffix'), LN_FLAGS)
+        else:
+            values, flags, operands = {}, set(), [a for a in args if a != '--']
+        folder = option_values(values, '-t', '--target-directory')
+        if folder:  # -t DIR, -st DIR, --target-directory[=]DIR or a prefix of it: every operand is a source
+            dest, sources = folder[-1], operands
+        elif len(operands) >= 2:
+            dest, sources = operands[-1], operands[:-1]
+        elif operands:  # ln TARGET: the link is made in the current folder, under the target's own name
+            dest, sources = under('.', os.path.basename(operands[0].rstrip('/')) or operands[0]), operands
+        else:
+            dest, sources = None, []
+        got = PROTECTED.hit(dest) if dest else False
+        if got:
+            return lake_deny(got)
+        symbolic = prog == 'ln' and flags & {'-s', '--symbolic'}
+        got = first_hit(PROTECTED.hit(x) for x in sources) if not symbolic else False
+        if got:  # a hard link is the protected file itself, under a new name
+            return ('deny', MSG['hardlink_source']) if got is True else lake_deny(got)
+        return None
+    if prog in SED_NAMES + ('perl',) and in_place(prog, args):
+        got = first_hit(PROTECTED.hit(f) for f in inplace_files(prog, args))
+        if got:
+            return lake_deny(got)
     if prog in ('sqlite3', 'duckdb'):
         p = flag_parts(args, value_opts={'-cmd', '-init', '-separator', '-nullvalue', '-newline', '-vfs'})[2]
         readonly = '-readonly' in args or '--readonly' in args or bool(p and re.search(r'[?&](mode=ro|immutable=1)', p[0]))
-        if p and PROTECTED.hit(p[0]) and not PROTECTED.backup(p[0]) and not readonly:
+        got = PROTECTED.hit(p[0]) if p and not PROTECTED.backup(p[0]) and not readonly else False
+        if got:
             sql = ' '.join(p[1:])
             if not sql or DB_WRITE.search(sql) or any(a.startswith('<') for a in args):
-                return 'deny', MSG['lake']
+                return lake_deny(got)
         return None
     if prog in READERS:
         return ('deny', MSG['env']) if reads_env(prog, args) else None
@@ -3308,6 +3787,873 @@ def analyze_command(toks, depth, raw=None, mutations=None):
     return None
 
 
+
+
+# ---------------------------------------------------------------- programs that write files their options name
+# Shell writers the guard reads for their targets (review AGENT-CORE-KIT-FIX-REVIEW-2 2), each checked against
+# protected_dirs like a redirect's target: a patch applier's files (apply_patch, patch, git apply, below), dd's of=,
+# an archive extracted into a folder, a compressor's file operands, a download's output file or folder. When the
+# guard cannot name what a writer writes (a patch from an unreadable pipe, an archive that may hold absolute paths, a
+# config file of options), it denies while protected folders are configured. This is a list: a writer it does not
+# know (a script, a compiler, a converter with an output option) is not checked, and the README says so.
+PATCHERS = {'apply_patch', 'applypatch'}  # Codex's patch format, as its shell tool runs it
+COMPRESSORS = {'gzip', 'gunzip', 'pigz', 'unpigz', 'bzip2', 'bunzip2', 'pbzip2', 'xz', 'unxz', 'lzma', 'unlzma',
+               'lzip', 'zstd', 'unzstd', 'lz4', 'unlz4', 'compress', 'uncompress', 'brotli'}
+ARCHIVERS = {'tar', 'gtar', 'bsdtar', 'unzip', 'zip', '7z', '7za', '7zr', '7zz', 'unrar', 'rar', 'cpio', 'ar'}
+SHELL_WRITERS = PATCHERS | COMPRESSORS | ARCHIVERS | {'dd', 'patch', 'curl', 'wget', 'codex'}  # and scp, with cp
+CURL_FILES = {'-o', '--output', '-D', '--dump-header', '-c', '--cookie-jar', '--trace', '--trace-ascii', '--stderr',
+              '--libcurl', '--etag-save', '--hsts', '--alt-svc', '--output-dir'}
+CURL_LETTERS = 'AbcCdDeEFHhKmoPQrtTuUwxXyYz'  # short options that take a value
+WGET_FILES = {'--output-document', '--output-file', '--append-output', '--directory-prefix', '--save-cookies',
+              '--warc-file'}
+WGET_LETTERS = 'aABDeiIloOPQRtTUwX'
+TAR_LETTERS = 'bCfFgHIKLNTVX'
+PATCH_LETTERS = 'BdDFgioprVYz'
+DIFF_PATH = re.compile(r'^(\+\+\+|---|\*\*\*|Index:|rename (?:from|to)|copy (?:from|to)|diff --git|Binary files)[ \t]+(.*)$')
+
+
+def _long(arg, names, shortest=4):
+    """(name, value or None) when arg is one of the long options names, also as an unambiguous getopt-style prefix
+    (--out=x) and with =value; else None. Any prefix of a name counts, so a guess errs towards a check."""
+    name, eq, value = arg.partition('=')
+    if name in names or (len(name) >= shortest and any(n.startswith(name) for n in names)):
+        return name, (value if eq else None)
+    return None
+
+
+def literal_path(path, base=None):
+    """A path that comes from file content, not from the shell (a patch header): no expansion, made absolute against
+    base (else the tracked folder). Uncertain when base is."""
+    if base is not None and not os.path.isabs(path):
+        return join_tok(base, path)
+    token = ExpandedOperand(path)
+    token.source_operand = path
+    token.path_uncertain = False
+    return token
+
+
+def join_tok(base, path):
+    """base/path as one operand that is uncertain when either part is (a $VAR the guard could not expand)."""
+    token = ExpandedOperand(os.path.join(base, path))
+    token.source_operand = token
+    token.path_uncertain = bool(getattr(base, 'path_uncertain', False) or getattr(path, 'path_uncertain', False)
+                                or unresolved_path(str(base), str(base)))
+    return token
+
+
+def placed_text(source):
+    """The text of the file source names (a diff or patch file, a < redirect), relative to the tracked folder; an
+    Unplaced when the guard cannot tell which file that is (a variable, or a relative name while the folder is
+    unknown), None when it cannot read it."""
+    value = expand(source)
+    if unresolved_path(value, source):
+        return Unplaced(source, UNKNOWN_VALUE)
+    if STATE['cwd'] is None and not os.path.isabs(os.path.expanduser(value)):
+        return Unplaced(source, UNKNOWN_FOLDER)
+    return read_text(value)
+
+
+def unread(texts, what):
+    """The deny for texts (stdin_texts, placed_text) the guard could not read: an Unplaced names its file."""
+    for text in texts:
+        if isinstance(text, Unplaced):
+            return lake_deny(text)
+    return ('deny', MSG['writer_unknown'] % what) if None in texts else None
+
+
+def stdin_texts(redirs):
+    """[text] a command reads on stdin: its heredocs, here-strings and < files, else the text the previous pipeline
+    stage prints; None in the list for a source the guard cannot read. [] when it reads no stdin the guard can see."""
+    texts = []
+    for op, target in redirs:
+        if op in ('<<', '<<-') and target.startswith(HEREDOC_MARK):
+            texts.append(proven_heredoc_body(target))
+        elif op == '<<<':
+            value = expand(target)
+            texts.append(None if unresolved_path(value, target) else value + '\n')
+        elif op == '<':
+            texts.append(placed_text(target))
+    if not texts and STATE['pipe']:
+        texts.append(piped_text(STATE['pipe'][-1]))
+    return texts
+
+
+C_ESCAPES = {'a': 7, 'b': 8, 'f': 12, 'n': 10, 'r': 13, 't': 9, 'v': 11, '\\': 92, '"': 34}
+
+
+def c_unquote(text):
+    """(name, length) for a C-quoted name at the start of text, else None. git writes a name with a special or
+    non-ASCII character that way by default (core.quotePath: "b/Kundendaten-Z\\303\\274rich/p.txt", backslash escapes and
+    octal bytes of its UTF-8), and git apply and GNU patch decode it before they open the file."""
+    if not text.startswith('"'):
+        return None
+    out, i = bytearray(), 1
+    while i < len(text):
+        ch = text[i]
+        if ch == '"':
+            return out.decode('utf-8', 'replace'), i + 1
+        if ch == '\\':
+            octal = re.match(r'[0-7]{1,3}', text[i + 1:i + 4])
+            if octal:
+                out.append(int(octal.group(0), 8) & 0xFF)
+                i += 1 + len(octal.group(0))
+            elif text[i + 1:i + 2] in C_ESCAPES and text[i + 1:i + 2]:
+                out.append(C_ESCAPES[text[i + 1]])
+                i += 2
+            else:
+                return None  # an escape neither reader accepts: no name
+            continue
+        out += ch.encode('utf-8', 'replace')
+        i += 1
+    return None
+
+
+def header_names(rest):
+    """Every file name the text of one diff header can mean: each C-quoted name in it, decoded; the text up to a tab
+    (a name with spaces, before its timestamp); and each word."""
+    names, i = set(), 0
+    while True:
+        i = rest.find('"', i)
+        if i < 0:
+            break
+        quoted = c_unquote(rest[i:])
+        if quoted:
+            names.add(quoted[0])
+            i += quoted[1]
+        else:
+            i += 1
+    names.add(rest.split('\t')[0].strip())
+    names.update(word.strip('"\'') for word in rest.split())
+    return {name for name in names if name and name != '/dev/null'}
+
+
+def strip_components(name, count, every_slash=False):
+    """name less its first count folders, as -p<count> strips it; None when it has fewer, so the applier finds no
+    file under that reading. GNU patch (and tar's --strip-components) count a run of slashes once. git apply counts
+    every slash (find_name_common, find_name_gnu and skip_tree_prefix in git's apply.c) and then squashes the runs
+    left in the rest (squash_slash): every_slash."""
+    if every_slash:
+        for _ in range(count):
+            cut = name.find('/')
+            if cut < 0:
+                return None
+            name = name[cut + 1:]
+        return re.sub('/{2,}', '/', name) or None
+    for _ in range(count):
+        cut = name.find('/')
+        if cut < 0:
+            return None
+        name = name[cut + 1:].lstrip('/')
+    return name or None
+
+
+def diff_paths(text, strip='any', git=False):
+    """The paths a unified, context or git diff names in its file headers, read as the applier reads them: a C-quoted
+    name decoded, then the leading folders -p removes. strip: a set of -p depths (git apply -p<n>, patch -p<n>; a
+    rename/copy from/to line carries no a/ or b/ prefix, so it loses one folder less, and patch -p0 reads it under a/
+    and b/); 'base' for patch without -p (the name as written and its base name); 'any' when the depth is not known
+    (every depth). git: read as git apply counts -p, every slash one folder (see strip_components)."""
+    out = set()
+    for line in str(text).split('\n'):
+        m = DIFF_PATH.match(line.rstrip('\r'))
+        if not m:
+            continue
+        renamed = m.group(1).startswith(('rename', 'copy'))
+        for name in header_names(m.group(2)):
+            if strip == 'any':
+                parts = [p for p in name.split('/') if p]
+                out.add(name)
+                out.update('/'.join(parts[k:]) for k in range(len(parts)))
+            elif strip == 'base':
+                out.update({name, name.rstrip('/').rsplit('/', 1)[-1]})
+            else:
+                for depth in strip:
+                    if renamed:
+                        out.update(p for p in (strip_components(name, max(depth - 1, 0), git),
+                                               'a/' + name if depth == 0 else None, 'b/' + name if depth == 0 else None)
+                                   if p)
+                    else:
+                        out.add(strip_components(name, depth, git))
+    out.discard(None)
+    return out
+
+
+def strip_depth(values, default):
+    """The -p depths an applier uses: the last -p value given (a set of one), default when none is, 'any' when the
+    value is not a plain number the guard can read."""
+    if not values:
+        return default
+    value = str(values[-1]).strip()
+    return {int(value)} if re.fullmatch(r'\d{1,4}', value) else 'any'
+
+
+def _patch_text_paths(text):
+    """Paths an apply_patch (Codex format) patch writes or deletes, every header-like spelling included; None when it
+    is not a patch Codex would read."""
+    import codex_hook
+    try:
+        files = codex_hook.patch_files(text)
+    except codex_hook.PatchError:
+        files = []
+    named = {p for op, path, hunks, source in files for p in (path, source) if p} | codex_hook.header_like_paths(text)
+    return (named if files else None), named
+
+
+def apply_patch_decision(args, redirs):
+    """apply_patch <patch> / apply_patch <<EOF: every path the patch names, relative to the tracked folder."""
+    plain = [a for a in args if a != '--']
+    if plain:
+        texts = [None if getattr(plain[0], 'path_uncertain', False) else plain[0]]
+    else:
+        texts = stdin_texts(redirs)
+    for text in texts:
+        if text is None or isinstance(text, Unplaced):
+            return unread([text], 'a patch the guard cannot read')
+        parsed, named = _patch_text_paths(text)
+        for path in named:
+            for spelling in (path, './' + path if path.startswith('~') else path):
+                got = PROTECTED.hit(literal_path(spelling))
+                if got:
+                    return lake_deny(got)
+        if parsed is None:
+            return 'deny', MSG['writer_unknown'] % 'a patch that is not in apply_patch form'
+    return None
+
+
+PATCH_LONG = {'--directory': 'd', '--input': 'i', '--output': 'o', '--reject-file': 'r', '--dry-run': 'C',
+              '--check': 'C', '--strip': 'p'}
+PATCH_LONG_VALUES = {'--fuzz', '--prefix', '--basename-prefix', '--suffix', '--version-control',
+                     '--define', '--quoting-style', '--reject-format', '--read-only', '--get', '--debug'}
+
+
+def patch_decision(args, redirs):
+    """patch(1): its -o/-r outputs and original-file operand, and every file the diff names (each -p reading),
+    relative to -d or the tracked folder. A diff it cannot read is denied whatever the operands say: an operand may be
+    an option's value."""
+    values, plain, k = {}, [], 0
+    while k < len(args):
+        a = args[k]
+        if a.startswith('--') and a != '--':
+            name, eq, value = a.partition('=')
+            hit = [v for n, v in PATCH_LONG.items() if n == name or (len(name) >= 4 and n.startswith(name))]
+            takes = hit and hit[0] != 'C' or any(n.startswith(name) for n in PATCH_LONG_VALUES)
+            if not eq and takes and k + 1 < len(args):
+                value, k = args[k + 1], k + 1
+            for letter in hit:
+                values.setdefault(letter, []).append(value)
+        elif a.startswith('-') and len(a) > 1 and a != '--':
+            for n, ch in enumerate(a[1:], 1):
+                if ch in PATCH_LETTERS + 'x':
+                    value = a[n + 1:]
+                    if not value and k + 1 < len(args):
+                        value, k = args[k + 1], k + 1
+                    values.setdefault(ch, []).append(value)
+                    break
+                values.setdefault(ch, [])
+        elif a != '--':
+            plain.append(a)
+        k += 1
+    if 'C' in values:
+        return None  # --dry-run (GNU) or -C (BSD): writes nothing
+    base = (values.get('d') or [None])[-1]
+    targets = list(values.get('o', [])) + list(values.get('r', []))
+    if base is not None:
+        targets.append(base)
+    if plain:  # patch [options] originalfile [patchfile]: the original is the file it changes
+        targets.append(plain[0] if base is None else join_tok(base, plain[0]))
+    got = first_hit(PROTECTED.hit(t if isinstance(t, ExpandedOperand) else operand_value(t, t)) for t in targets
+                    if t and t != '-')
+    if got:
+        return lake_deny(got)
+    source = (values.get('i') or plain[1:2] or [None])[-1]
+    texts = [placed_text(source)] if source and source != '-' else stdin_texts(redirs)
+    decision = unread(texts, 'a diff the guard cannot read')
+    if decision:
+        return decision
+    where = None
+    if base is not None:
+        where = base if isinstance(base, ExpandedOperand) else operand_value(base, base)
+        if not os.path.isabs(os.path.expanduser(where)):
+            if STATE['cwd'] is None:
+                return lake_deny(Unplaced(where, UNKNOWN_FOLDER))  # -d into a folder the guard cannot place
+            where = join_tok(STATE['cwd'], where)
+    depth = strip_depth(values.get('p'), 'base')  # GNU patch without -p opens the base name
+    for text in texts:
+        for path in diff_paths(text, depth):
+            got = PROTECTED.hit(literal_path(path, where))
+            if got:
+                return lake_deny(got)
+    return None
+
+
+def _repo_root(where):
+    here = os.path.abspath(where)
+    while True:
+        if os.path.exists(os.path.join(here, '.git')):
+            return here
+        up = os.path.dirname(here)
+        if up == here:
+            return None
+        here = up
+
+
+GIT_APPLY_LONG = ('--directory', '--build-fake-ancestor', '--include', '--exclude', '--whitespace', '--check',
+                  '--stat', '--numstat', '--summary', '--apply', '--cached')
+
+
+def git_apply_decision(rest, where, tree, redirs, known):
+    """git apply: every path its diffs name as -p<n> reads them (default -p1, and -p0 for the traditional diffs whose -p
+    git guesses), under --directory, from the work tree's top and from the folder it runs in. Nothing for --check,
+    --stat, --numstat, --summary (without --apply) and --cached, which leave the work tree alone. known: the folder it
+    runs in is known."""
+    prefix, files, modes, outputs, depths, end, k = '', [], set(), [], [], False, 0
+    while k < len(rest):
+        a = rest[k]
+        if end or a == '-' or not a.startswith('-'):
+            files.append(a)
+        elif a == '--':
+            end = True
+        elif not a.startswith('--'):
+            for n, ch in enumerate(a[1:], 1):
+                if ch in 'pC':  # -p<n> and -C<n> take a number, attached or as the next word
+                    value = a[n + 1:]
+                    if not value and k + 1 < len(rest):
+                        value, k = rest[k + 1], k + 1
+                    if ch == 'p':
+                        depths.append(value)
+                    break
+        elif a.startswith('--'):
+            name, eq, value = a.partition('=')
+            hit = [n for n in GIT_APPLY_LONG if n == name or (len(name) >= 5 and n.startswith(name))]
+            if hit and hit[0] in ('--directory', '--build-fake-ancestor', '--include', '--exclude', '--whitespace'):
+                if not eq and k + 1 < len(rest):
+                    value, k = rest[k + 1], k + 1
+                if hit[0] == '--directory':
+                    prefix = value
+                elif hit[0] == '--build-fake-ancestor':
+                    outputs.append(value)
+            modes.update(hit)
+        k += 1
+    if not modes & {'--apply'} and modes & {'--check', '--stat', '--numstat', '--summary', '--cached'}:
+        return None
+    got = first_hit(PROTECTED.hit(o) for o in outputs if o)
+    if got:
+        return lake_deny(got)
+    if tree == '':
+        return 'deny', MSG['writer_unknown'] % 'a work tree the guard cannot tell'
+    texts = []
+    for f in files or ['-']:
+        if f == '-':
+            texts += stdin_texts(redirs)
+            continue
+        value = expand(f)
+        if unresolved_path(value, f):
+            texts.append(Unplaced(f, UNKNOWN_VALUE))
+        elif not known and not os.path.isabs(os.path.expanduser(value)):
+            texts.append(Unplaced(f, UNKNOWN_FOLDER))
+        else:
+            texts.append(read_text(os.path.join(where, os.path.expanduser(value))))
+    decision = unread(texts, 'a diff the guard cannot read')
+    if decision:
+        return decision
+    if not texts:
+        return None
+    if not known:  # the folder it applies in is unknown: name a path of the diff
+        named = sorted(p for text in texts for p in diff_paths(text, strip_depth(depths, {0, 1}), git=True) if p)
+        return lake_deny(Unplaced(literal_path(named[0] if named else '-'), UNKNOWN_FOLDER))
+    bases = {b for b in (tree, _repo_root(where), where) if b}
+    depth = strip_depth(depths, {0, 1})
+    for text in texts:
+        for path in diff_paths(text, depth, git=True):
+            if prefix:  # git puts --directory in front of the name and squashes the slashes: a leading one stays inside
+                path = re.sub('/{2,}', '/', prefix.rstrip('/') + '/' + path)
+            for base in bases:
+                got = PROTECTED.hit(literal_path(path, base))
+                if got:
+                    return lake_deny(got)
+    return None
+
+
+def _short_values(args, letters, wanted, flags=''):
+    """Short options of a getopt-style program: ({letter: [values]} for the letters in wanted, the flag letters of
+    flags seen, the arguments that are not options or option values)."""
+    found, seen, plain, k, end = {}, set(), [], 0, False
+    while k < len(args):
+        a = args[k]
+        if end or a == '-' or not a.startswith('-') or a.startswith('--'):
+            if a == '--' and not end:
+                end = True
+            elif end or not a.startswith('--'):
+                plain.append(a)
+            k += 1
+            continue
+        for n, ch in enumerate(a[1:], 1):
+            if ch in flags:
+                seen.add(ch)
+            if ch in letters:
+                value = a[n + 1:]
+                if not value and k + 1 < len(args):
+                    value, k = args[k + 1], k + 1
+                if ch in wanted:
+                    found.setdefault(ch, []).append(value)
+                break
+        k += 1
+    return found, seen, plain
+
+
+def gnu_options(args, short_values='', long_values=(), long_flags=(), prefixes=True):
+    """(values, flags, operands) of a getopt_long command line: values maps '-x' or '--name' to the values given (the
+    rest of a short option's word or the next word; =value or the next word for a long one), flags holds every other
+    short letter and long name seen. A short option may sit in a cluster (-st DIR); a long one may be any unambiguous
+    prefix of the names listed when prefixes is true (rsync takes only full names). Options may follow operands, as GNU
+    getopt permutes them; `--` ends them."""
+    values, flags, operands, k, end = {}, set(), [], 0, False
+    names = tuple(long_values) + tuple(long_flags)
+    while k < len(args):
+        a = args[k]
+        if end or a == '-' or not a.startswith('-'):
+            operands.append(a)
+        elif a == '--':
+            end = True
+        elif a.startswith('--'):
+            name, eq, value = a.partition('=')
+            hits = [n for n in names if n == name] or ([n for n in names if n.startswith(name)] if prefixes else [])
+            full = hits[0] if len(hits) == 1 else name
+            if full in long_values:
+                if not eq:
+                    value = args[k + 1] if k + 1 < len(args) else ''
+                    k += 1
+                values.setdefault(full, []).append(value)
+            else:
+                flags.add(full)
+        else:
+            for n, ch in enumerate(a[1:], 1):
+                if ch in short_values:
+                    value = a[n + 1:]
+                    if not value:
+                        value = args[k + 1] if k + 1 < len(args) else ''
+                        k += 1
+                    values.setdefault('-' + ch, []).append(value)
+                    break
+                flags.add('-' + ch)
+        k += 1
+    return values, flags, operands
+
+
+def option_values(values, *names):
+    """Every value values (from gnu_options) holds for any of names, in order of the names."""
+    return [v for name in names for v in values.get(name, [])]
+
+
+def under(folder, path):
+    """path as an operand inside folder (unchanged when absolute): where a program puts an option's relative path."""
+    if not folder or os.path.isabs(os.path.expanduser(path)):
+        return path
+    return join_tok(folder if isinstance(folder, ExpandedOperand) else operand_value(folder, folder), path)
+
+
+def ancestor_target(token):
+    """token as a write target whose protected descendants it also removes (rsync --delete, --remove-source-files, tar
+    --remove-files): checked like rm -r, so a parent of a protected path entry counts."""
+    token = operand_value(str(token), token)  # a copy: the operand itself stays an ordinary target elsewhere
+    token.ancestor = True
+    return token
+
+
+RSYNC_VALUES = ('--backup-dir', '--suffix', '--info', '--debug', '--stderr', '--confine-root', '--chmod',
+                '--checksum-choice', '--block-size', '--rsh', '--rsync-path', '--max-delete', '--max-size', '--min-size',
+                '--max-alloc', '--partial-dir', '--usermap', '--groupmap', '--chown', '--timeout', '--contimeout',
+                '--modify-window', '--temp-dir', '--compare-dest', '--copy-dest', '--link-dest', '--compress-choice',
+                '--compress-level', '--compress-threads', '--skip-compress', '--filter', '--exclude', '--exclude-from',
+                '--include', '--include-from', '--files-from', '--copy-as', '--address', '--port', '--sockopts',
+                '--outbuf', '--remote-option', '--out-format', '--log-file', '--log-file-format', '--password-file',
+                '--early-input', '--bwlimit', '--stop-after', '--stop-at', '--write-batch', '--only-write-batch',
+                '--read-batch', '--protocol', '--iconv', '--checksum-seed', '--cc', '--zc', '--zl', '--zt')
+RSYNC_DELETES = {'--delete', '--del', '--delete-before', '--delete-during', '--delete-delay', '--delete-after',
+                 '--delete-excluded', '--delete-missing-args'}
+
+
+def rsync_targets(args):
+    """What rsync writes or removes: its destination, which a --delete option prunes (like rm -r: a parent of a
+    protected folder counts), the sources --remove-source-files deletes, --backup-dir, --partial-dir and --temp-dir
+    (inside the destination when relative), and --log-file and the batch files."""
+    values, flags, operands = gnu_options(args, 'BeT@fM', RSYNC_VALUES, prefixes=False)
+    dest = operands[-1] if len(operands) >= 2 else None
+    sources = operands[:-1] if dest is not None else operands
+    targets = []
+    if dest is not None:
+        targets.append(ancestor_target(dest) if flags & RSYNC_DELETES else dest)
+        folder = dest if dest.endswith('/') or os.path.isdir(resolve(dest)) else os.path.dirname(dest)
+        for value in option_values(values, '--backup-dir', '--partial-dir', '--temp-dir', '-T'):
+            targets += [value, under(folder, value)]
+    if flags & {'--remove-source-files', '--remove-sent-files'}:
+        targets += [ancestor_target(s) for s in sources]
+    targets += option_values(values, '--log-file', '--write-batch', '--only-write-batch')
+    return [t for t in targets if t]
+
+
+INSTALL_VALUES = ('--group', '--mode', '--owner', '--suffix', '--target-directory', '--strip-program')
+INSTALL_FLAGS = ('--backup', '--compare', '--directory', '--preserve-timestamps', '--strip', '--no-target-directory',
+                 '--verbose', '--preserve-context', '--context', '--debug', '--help', '--version')
+LN_FLAGS = ('--backup', '--directory', '--force', '--interactive', '--logical', '--no-dereference', '--physical',
+            '--relative', '--symbolic', '--no-target-directory', '--verbose', '--help', '--version')
+SED_NAMES = ('sed', 'gsed')  # GNU sed under its own name and as Homebrew's gsed
+
+
+def in_place(prog, args):
+    """True when sed or perl edits its files in place, in every spelling: sed -i[SUFFIX], a short-flag cluster that
+    reaches i (-Ei, -ni, -si), --in-place[=SUFFIX] or any prefix of it; perl -i[EXT] alone or inside a cluster of
+    switches (-pi, -0pi, -ni, -l0pi), before the program's own arguments. perl takes the value of -e, -E, -I, -M and -m
+    from the next word when none is attached (measured on perl 5.40: -C, -d, -D, -F, -l, -V, -x and -0 never do), so
+    that word is skipped and the switches after it are read."""
+    if prog in SED_NAMES:
+        return sed_arguments(args)[2]
+    k = 0
+    while k < len(args):
+        a = args[k]
+        if a == '--' or a == '-' or not a.startswith('-'):
+            return False  # the program (or, after -e, its first input): perl's switches end here
+        n = 1
+        while n < len(a):
+            ch = a[n]
+            n += 1
+            if ch == 'i':
+                return True
+            if ch in 'eEIMm':
+                k += n == len(a)  # the program text, folder or module is the next word when none is attached
+                break
+            if ch in 'FxdDCV':
+                break  # the rest of the word is this switch's value
+            if ch == '0' and a[n:n + 1] in ('x', 'X'):
+                n += 1
+                while n < len(a) and a[n] in '0123456789abcdefABCDEF':
+                    n += 1
+            elif ch in '0l':
+                while n < len(a) and a[n] in '01234567':
+                    n += 1
+        k += 1
+    return False
+
+
+TAR_MEMBER_LIMIT = 20000  # members of one archive the guard lists; a bigger one counts as unreadable
+TAR_SIZE_LIMIT = 256 * 2 ** 20  # bytes of an archive file the guard opens to list it
+
+
+def tar_members(path):
+    """[(name, link target or None, kind)] of the tar archive at path (plain, gzip, bzip2 or xz), read without
+    extracting; None when it cannot be listed (not there, not a regular file, too big, another format)."""
+    import tarfile
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) > TAR_SIZE_LIMIT:
+            return None
+        members = []
+        with tarfile.open(path, 'r:*') as archive:
+            while True:
+                analysis_remaining()
+                info = archive.next()
+                if info is None:
+                    return members
+                members.append((info.name, info.linkname if info.issym() or info.islnk() else None,
+                                'sym' if info.issym() else 'hard' if info.islnk() else ''))
+                if len(members) > TAR_MEMBER_LIMIT:
+                    return None
+    except (tarfile.TarError, OSError, EOFError, ValueError, UnicodeError):
+        return None
+
+
+def tar_member_path(name, strip):
+    """name as GNU tar writes it on extraction: None for a name with a '..' folder (tar skips it), leading slashes
+    dropped (tar strips them without -P), then strip leading folders (--strip-components); None when fewer."""
+    if '..' in name.split('/'):
+        return None
+    name = name.lstrip('/')
+    return strip_components(name, strip) if strip else (name or None)
+
+
+def env_words(name):
+    """The option words an environment variable adds (TAR_OPTIONS): from the command's own prefix, a variable set
+    earlier in the script, else the hook's own environment. [] when unset; None when its value cannot be known."""
+    if name in STATE['penv']:
+        value = STATE['penv'][name]
+    elif name in STATE['vars']:
+        value = STATE['vars'][name]
+    elif name in STATE['unknown'] or '*' in STATE['restricted']:
+        return None
+    else:
+        value = os.environ.get(name, '')
+    if re.search(r'[$`]', str(value)):
+        return None
+    try:
+        return shlex.split(str(value))
+    except ValueError:
+        return None
+
+
+def download_targets(prog, args):
+    """(files and folders a download writes, an opaque reason or None) for curl and wget."""
+    targets, opaque = [], None
+    if prog == 'curl':
+        remote, upload, out_dir = False, False, None
+        for k, a in enumerate(args):
+            if a.startswith('--'):
+                name, eq, value = a.partition('=')
+                value = value if eq else (args[k + 1] if k + 1 < len(args) else '')
+                if name in CURL_FILES:
+                    targets.append(value)
+                    if name == '--output-dir':
+                        out_dir = value
+                elif name in ('--remote-name', '--remote-name-all', '--remote-header-name'):
+                    remote = True
+                elif name == '--upload-file':
+                    upload = True
+                elif name == '--config':
+                    opaque = 'curl options read from a config file'
+        found, seen, plain = _short_values(args, CURL_LETTERS, 'oDcKT', flags='OJ')
+        targets += found.get('o', []) + found.get('D', []) + found.get('c', [])
+        if 'K' in found:
+            opaque = 'curl options read from a config file'
+        if seen or remote:
+            targets.append(out_dir or '.')  # -O and -J name the file after the URL, in the current folder
+        if upload or 'T' in found:
+            targets += [a for a in args if re.match(r'^file:', a)]  # an upload to a file: URL writes that file
+        return [t for t in targets if t and t != '-'], opaque
+    # wget: every download lands in -O's file, else under -P's folder or the current folder
+    document, folder, spider = None, None, False
+    for k, a in enumerate(args):
+        opt = _long(a, WGET_FILES | {'--spider'}, shortest=5)
+        if not opt:
+            continue
+        name, value = opt
+        if '--spider'.startswith(name):
+            spider = True
+            continue
+        value = value if value is not None else (args[k + 1] if k + 1 < len(args) else '')
+        targets.append(value)
+        if '--output-document'.startswith(name):
+            document = value
+        elif '--directory-prefix'.startswith(name):
+            folder = value
+    found, seen, plain = _short_values(args, WGET_LETTERS, 'OPoa')
+    targets += found.get('o', []) + found.get('a', [])
+    document = (found.get('O') or [document])[-1]
+    folder = (found.get('P') or [folder])[-1]
+    if document:
+        targets.append(document if folder is None or os.path.isabs(os.path.expanduser(document))
+                       else join_tok(folder, document))
+    if not spider and not document:
+        targets.append(folder or '.')
+    return [t for t in targets if t and t != '-'], opaque
+
+
+TAR_NAMES = ('--directory', '--file', '--listed-incremental', '--extract', '--get', '--create', '--append', '--update',
+             '--catenate', '--concatenate', '--delete', '--to-stdout', '--to-command', '--absolute-names',
+             '--remove-files', '--one-top-level', '--strip-components', '--transform', '--xform',
+             '--keep-directory-symlink')
+TAR_TAKES = ('--directory', '--file', '--listed-incremental', '--to-command', '--strip-components', '--transform',
+             '--xform')  # a value, with = or as the next word (--one-top-level takes one only after =)
+TAR_SUFFIX = re.compile(r'(\.tar)?(\.(gz|tgz|taz|z|bz2|tbz2?|tz2|xz|txz|lz|lzma|tlz|lzo|zst|tzst))?$', re.I)
+
+
+def tar_targets(prog, args, redirs=()):
+    """(what tar writes or removes, an opaque reason or None). Written: the archive it creates or changes, -g's file,
+    and on extraction the folder it extracts into (each -C from the one before, then --one-top-level) and, from the
+    archive's own member list, every member path, link target included, after --strip-components; removed: the files
+    --remove-files adds (like rm -r). TAR_OPTIONS adds its words first. Opaque: an archive it cannot list (a pipe or
+    stdin, not there yet, another format) while a bare name is protected (with path entries only, the folder it
+    extracts into counts like rm -r's target instead), --transform or bsdtar -s renaming members, -P, --to-command."""
+    extra = env_words('TAR_OPTIONS')
+    if extra is None:
+        return [], 'TAR_OPTIONS set to a value the guard cannot read'
+    words, modes, dirs, archives, outputs, operands = list(args), set(), [], [], [], []
+    top, strip, renamed = None, 0, False
+    if words and not words[0].startswith('-'):  # the old form: tar xzf a.tar -C dir
+        key, words = words[0], words[1:]
+        for ch in key:
+            modes.add(ch)
+            if ch in TAR_LETTERS:
+                value, words = (words[0], words[1:]) if words else ('', words)
+                (dirs if ch == 'C' else archives if ch == 'f' else outputs if ch == 'g' else []).append((value, None))
+    words = extra + words
+    chain, k = None, 0
+    while k < len(words):
+        a = words[k]
+        opt = _long(a, set(TAR_NAMES)) if a.startswith('--') else None
+        if opt:
+            name, value = opt
+            full = next(n for n in TAR_NAMES if n.startswith(name))
+            if full in TAR_TAKES and value is None and k + 1 < len(words):
+                value, k = words[k + 1], k + 1
+            if full == '--to-command':
+                return [], 'tar --to-command runs a program'
+            if full in ('--transform', '--xform'):
+                renamed = True
+            elif full == '--strip-components':
+                if not re.fullmatch(r'\d{1,4}', str(value or '')):
+                    return [], 'tar --strip-components with a value the guard cannot read'
+                strip = int(value)
+            elif full == '--one-top-level':
+                top = value if value else ''
+            elif full in ('--remove-files', '--keep-directory-symlink'):
+                modes.add(full)
+            elif full == '--directory':
+                dirs.append((value or '', k))
+                chain = value if chain is None or os.path.isabs(os.path.expanduser(value or '')) else join_tok(chain, value)
+            elif full in ('--file', '--listed-incremental'):
+                (archives if full == '--file' else outputs).append((value or '', k))
+            else:
+                modes.add({'--extract': 'x', '--get': 'x', '--create': 'c', '--append': 'r', '--update': 'u',
+                           '--catenate': 'A', '--concatenate': 'A', '--delete': '--delete', '--to-stdout': 'O',
+                           '--absolute-names': 'P'}[full])
+        elif a.startswith('-') and not a.startswith('--') and len(a) > 1:
+            for n, ch in enumerate(a[1:], 1):
+                modes.add(ch)
+                if ch == 's':
+                    renamed = renamed or prog == 'bsdtar' or sys.platform == 'darwin'  # bsdtar -s renames members
+                if ch in TAR_LETTERS:
+                    value = a[n + 1:]
+                    if not value and k + 1 < len(words):
+                        value, k = words[k + 1], k + 1
+                    if ch == 'C':
+                        dirs.append((value, k))
+                        chain = value if chain is None or os.path.isabs(os.path.expanduser(value)) else join_tok(chain, value)
+                    elif ch in 'fg':
+                        (archives if ch == 'f' else outputs).append((value, k))
+                    break
+        elif not a.startswith('-') or a == '-':
+            operands.append(under(chain, a) if chain is not None else a)  # create mode reads it from the -C before it
+        k += 1
+    targets = [value for value, _ in outputs]
+    if modes & {'c', 'r', 'u', 'A', '--delete'}:
+        targets += [value for value, _ in archives]
+        if '--remove-files' in modes:
+            targets += [ancestor_target(t) for t in operands if t]
+    if 'x' not in modes or 'O' in modes:
+        return targets, None
+    if 'P' in modes:
+        return targets, 'tar -P extracts absolute paths'
+    if renamed:
+        return targets, 'tar --transform or -s renames the members as it extracts them'
+    folder, chain = '.', None
+    for d, _ in dirs:  # each -C is taken from the folder the one before it entered
+        chain = d if chain is None or os.path.isabs(os.path.expanduser(d)) else join_tok(chain, d)
+        targets += [d, chain]
+        folder = chain
+    if not dirs:
+        targets.append('.')
+    archive = archives[-1][0] if archives else '-'
+    if top is not None:  # --one-top-level: a folder named after the archive, or the one given
+        top = top or TAR_SUFFIX.sub('', os.path.basename(str(archive))) or 'archive'
+        folder = under(folder, top)
+        targets.append(folder)
+    if archive == '-':
+        archive = next((target for op, target in redirs if op == '<'), None)
+    path = None
+    if archive and not unresolved_path(expand(archive), archive) and not re.search(r'[$`]', str(archive)):
+        full = os.path.expanduser(str(archive))
+        if os.path.isabs(full) or STATE['cwd'] is not None:
+            path = full if os.path.isabs(full) else os.path.join(STATE['cwd'], full)
+    members = tar_members(path) if path else None
+    if members is None and (PROTECTED.names or '--keep-directory-symlink' in modes):
+        return targets, ('tar_members', archive if archive and archive != '-' else 'stdin')
+    if members is None:  # only path entries: a member lands below folder (tar refuses .. and strips a leading /)
+        return targets + [ancestor_target(folder)], None
+    for name, link, kind in members:
+        where = tar_member_path(name, strip)
+        if where is None:
+            continue
+        targets.append(under(folder, where))
+        if kind == 'sym':  # a later member, or a later write, goes through the link to where it points
+            targets.append(under(folder, os.path.join(os.path.dirname(where), link)))
+        elif kind == 'hard':
+            linked = tar_member_path(link, strip)
+            if linked:
+                targets.append(under(folder, linked))
+    return targets, None
+
+
+def archive_targets(prog, args, redirs=()):
+    """(folders and files an archiver, compressor or extractor writes, an opaque reason or None)."""
+    if prog in ('tar', 'gtar', 'bsdtar'):
+        return tar_targets(prog, args, redirs)
+    if prog == 'unzip':
+        found, seen, plain = _short_values(args, 'dx', 'd', flags='lptcvzZ:')
+        if seen - {':'}:
+            return [], None  # lists, tests or prints to stdout
+        if ':' in seen:
+            return [], 'unzip -: extracts paths outside the target folder'
+        return found.get('d') or ['.'], None
+    if prog == 'zip':
+        found, seen, plain = _short_values(args, 'bOntiIxZsP', 'O', flags='m')
+        return (found.get('O') or []) + plain[:1] + (plain[1:] if 'm' in seen else []), None  # -m removes the files
+    if prog in ('7z', '7za', '7zr', '7zz'):
+        command = next((a for a in args if not a.startswith('-')), '')
+        if '-so' in args or command in ('l', 't', 'h', 'i', 'b'):
+            return [], None
+        if command in ('x', 'e'):
+            return [a[2:] for a in args if a.startswith('-o')] or ['.'], None
+        rest = [a for a in args if not a.startswith('-')][1:]
+        return rest[:1], None  # a, u, d, rn: the archive
+    if prog in ('unrar', 'rar'):
+        command = next((a for a in args if not a.startswith('-')), '')
+        rest = [a for a in args if not a.startswith('-')][1:]
+        if command in ('x', 'e'):
+            return [a[3:] for a in args if a.startswith('-op')] + [a for a in rest[1:] if a.endswith('/')] + ['.'], None
+        return (rest[:1] if command and command not in ('l', 'lt', 'lb', 'v', 'vt', 'vb', 't', 'p') else []), None
+    if prog == 'cpio':
+        letters = ''.join(a[1:] for a in args if a.startswith('-') and not a.startswith('--'))
+        longs = {a.split('=', 1)[0] for a in args if a.startswith('--')}
+        found, seen, plain = _short_values(args, 'DFOIEHMRC', 'DFO')
+        if 'i' in letters or '--extract' in longs:
+            if '--no-absolute-filenames' not in longs:
+                return [], 'cpio -i extracts the paths the archive names, absolute ones included'
+            return found.get('D') or [a.split('=', 1)[1] for a in args if a.startswith('--directory=')] or ['.'], None
+        if 'p' in letters or '--pass-through' in longs:
+            return plain[-1:], None
+        return found.get('F', []) + found.get('O', []), None
+    if prog == 'ar':
+        key = args[0].lstrip('-') if args else ''
+        if 'x' in key:
+            return ['.'], None
+        if set(key) & set('rqdms'):
+            return [a for a in args[1:] if not a.startswith('-')][:1], None
+        return [], None
+    # a compressor writes next to each file operand and removes it, unless it prints to stdout or only tests or lists
+    found, seen, plain = _short_values(args, 'oSTMDB', 'o', flags='cltd')
+    longs = {a.split('=', 1)[0] for a in args if a.startswith('--')}
+    if seen & set('clt') or longs & {'--stdout', '--to-stdout', '--list', '--test'}:
+        return found.get('o', []), None
+    return found.get('o', []) + [a for a in plain if a != '-'], None
+
+
+def writer_decision(prog, args):
+    """The deny for a shell writer whose target sits in a protected folder, or whose target cannot be named."""
+    plain, redirs = split_redirects(args)
+    if prog in PATCHERS:
+        return apply_patch_decision(plain, redirs)
+    if prog == 'codex':
+        if plain[:1] == ['--codex-run-as-apply-patch']:
+            return apply_patch_decision(plain[1:], redirs)
+        if plain[:1] in (['apply'], ['a']):
+            return 'deny', MSG['writer_unknown'] % 'codex apply writes the diff of a cloud task'
+        return None
+    if prog == 'patch':
+        return patch_decision(plain, redirs)
+    if prog == 'dd':
+        targets, opaque = [a for a in plain if a.startswith('of=')], None
+    elif prog in ('curl', 'wget'):
+        targets, opaque = download_targets(prog, plain)
+    else:
+        targets, opaque = archive_targets(prog, plain, redirs)
+    for t in targets:
+        token = t if isinstance(t, ExpandedOperand) else operand_value(t, t)
+        decision = PROTECTED.write_deny(token, ancestor=getattr(token, 'ancestor', False)) if t else None
+        if decision:
+            return decision
+    if isinstance(opaque, tuple):  # tar members it cannot list
+        return 'deny', MSG['tar_unlisted'] % opaque[1]
+    if opaque:
+        return 'deny', MSG['writer_unknown'] % opaque
+    return None
 
 
 class TooDeep(Exception):
@@ -3377,7 +4723,8 @@ def check_tokens(tokens, depth, deferred=False, mutations=None):
     stack, pipe, scopes = [], [], ['function'] if deferred else []
     control = KEYWORDS | {'for', 'select', 'case', 'fi', 'done', 'esac'}
     uncertain_scope = any((t in control and getattr(t, 'quoted', None) is None)
-                          or (ASSIGN.match(t) and getattr(t, 'assignment', None) is None) for t in tokens)
+                          or ((ASSIGN.match(t) or APPEND.match(t)) and getattr(t, 'assignment', None) is None)
+                          for t in tokens)
     if uncertain_scope:
         return 'deny', MSG['deep']
     cond_cd = False  # a cd that ran only if an earlier command succeeded or failed, still inside its && chain
@@ -3396,6 +4743,7 @@ def check_tokens(tokens, depth, deferred=False, mutations=None):
                 return 'deny', MSG['deep']
             if kind == 'function':
                 STATE['body_file_unstable'] = True  # a defined function can replace the apparent producer of a body
+                STATE['functions_defined'] = True  # and the program a command substitution names
                 saved = (STATE['cwd'], dict(STATE['vars']), set(STATE['restricted']), set(STATE['unknown']), STATE['cwd_candidates'])
                 writes = set()
                 was_deferred, STATE['deferred_body'] = STATE['deferred_body'], True
@@ -3429,6 +4777,7 @@ def check_tokens(tokens, depth, deferred=False, mutations=None):
                     STATE['cwd'], STATE['vars'], STATE['restricted'], STATE['unknown'], STATE['cwd_candidates'], scopes, cond_cd, cond_vars = stack.pop()
                 pipe = [['<group>']]
             else:
+                cmd = redirects_last(cmd)  # a redirection before the command word must not hide the command
                 for inner in command_substitutions(cmd):
                     decision = sub_script(inner, depth + 1)
                     if decision:
@@ -3469,10 +4818,12 @@ def check_tokens(tokens, depth, deferred=False, mutations=None):
                     assigned = head[1:]
                 elif not all(shell_assignment(t) for t in assigned):
                     assigned = []  # command-prefix variables do not persist in the shell
-                names = {t.split('=', 1)[0] for t in assigned if ASSIGN.match(t)} | builtin_assignments(cmd) | loop_names
+                names = {assignment_name(t) for t in assigned if ASSIGN.match(t) or APPEND.match(t)} | builtin_assignments(
+                    cmd) | loop_names
                 old_vars, old_cwd = dict(STATE['vars']), STATE['cwd']
                 old_restricted = set(STATE['restricted'])
                 old_unknown = set(STATE['unknown'])
+                STATE.pop('chain_names', None)
                 try:
                     decision = analyze(cmd, depth, mutations=mutations)
                     note_body_file_writes(cmd)
@@ -3505,6 +4856,13 @@ def check_tokens(tokens, depth, deferred=False, mutations=None):
                         cond_cd = (old_cwd, STATE['cwd']) if before not in ('&&', '||') and old_cwd is not None and STATE['cwd'] is not None else True
                     else:
                         set_cwd(None)
+                chained = STATE.pop('chain_names', None)
+                if chained and not saved:  # a value from $(mktemp ...): known only along this && chain
+                    if after == '&&' and before != '||' and not scoped:
+                        cond_vars.update(chained)
+                    else:
+                        for name in chained:
+                            invalidate_variable(name)
                 if names and before in PIPES and after not in PIPES:
                     STATE['restricted'].update(restricted_added)
                     for name in names:
@@ -3555,6 +4913,7 @@ def check_script_body(text, depth=0, mutations=None):
     if depth == 0:
         STATE['moved'] = False
         STATE['body_file_unstable'] = False
+        STATE['functions_defined'] = False
         STATE['substitution_budget'] = MAX_SUBSTITUTIONS
     try:
         norm = normalize(text)
@@ -3596,21 +4955,433 @@ def trash_rewrite(text):
     return TRASH + (' -f' if force else '') + ' --' + tail
 
 
+SQL_INPUT_DEPTH = 32  # nesting a SQL tool's input may have; deeper input is refused rather than skipped
+
+
+def sql_strings(value, depth=0, keys=True):
+    """Every string in a SQL tool's input: values (and keys, unless keys=False), through nested objects and lists."""
+    if depth > SQL_INPUT_DEPTH:
+        raise TooDeep()
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if keys:
+                yield str(key)
+            yield from sql_strings(item, depth + 1, keys)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from sql_strings(item, depth + 1, keys)
+
+
 def check_sql_tool(tool_input):
-    sql = ' '.join(str(tool_input.get(k) or '') for k in ('query', 'sql', 'statement', 'migration'))
-    return ('deny', MSG['sql']) if DESTRUCTIVE_SQL.search(sql) else None
+    """A matched SQL MCP tool is judged on every string field of its input, nested ones included: connectors name
+    their SQL field differently (query, sql, statements, params.query, ...), and a schema change must not hide it."""
+    try:
+        strings = list(sql_strings(tool_input))
+        values = list(sql_strings(tool_input, keys=False))
+    except TooDeep:
+        return 'deny', MSG['deep']
+    # each string alone, and every value joined (with a space, and without one), as the earlier check joined its four
+    # fields: a statement split over two fields, even inside a keyword, is still one statement to a connector that
+    # concatenates them
+    if (any(DESTRUCTIVE_SQL.search(s) for s in strings) or DESTRUCTIVE_SQL.search(' '.join(values))
+            or DESTRUCTIVE_SQL.search(''.join(values))):  # also split inside a keyword: DR + OP TABLE
+        return 'deny', MSG['sql']
+    return None
 
 
 ADVISOR_MODEL = 'fable'  # claude/agents/advisor.md
+# Claude Code's own alias mapping: these variables point a model alias at another model id
+ALIAS_ENV = {'opus': 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'sonnet': 'ANTHROPIC_DEFAULT_SONNET_MODEL',
+             'haiku': 'ANTHROPIC_DEFAULT_HAIKU_MODEL'}
+# Claude Code's built-in subagents and the models its subagent documentation gives them (code.claude.com/docs/en/
+# sub-agents, read 27.11.2026). '' is no model of its own: CLAUDE_CODE_SUBAGENT_MODEL, else the main model. Explore runs
+# on the opus alias with some providers; web-fetch falls back to the main model where it cannot use haiku. fork is the
+# Agent tool's copy of the calling session.
+BUILTIN_AGENTS = {'general-purpose': ('',), 'explore': ('', 'opus'), 'plan': ('',), 'claude': ('',), 'fork': ('',),
+                  'statusline-setup': ('sonnet',), 'claude-code-guide': ('haiku',), 'web-fetch': ('haiku', '')}
+# Managed subagents: .claude/agents inside the managed settings folder (its path per system, from the managed settings
+# documentation; the agents subfolder is the subagent page's wording)
+MANAGED_AGENT_DIRS = ('/etc/claude-code/.claude/agents', '/Library/Application Support/ClaudeCode/.claude/agents')
+AGENT_SCAN_LIMIT = 5000  # definition files read for one call; a name not found within it is unknown, so it asks
 
 
-def check_agent(tool_input):
+class _ScanLimit(Exception):
+    pass
+
+
+def agent_dirs(cwd):
+    """Folders Claude Code loads subagent files from (each scanned with its subfolders): the managed folder, every
+    .claude/agents from the session folder up to the repo root, the user's (CLAUDE_CONFIG_DIR, ~/.claude), then the
+    kit's own role files. Plugin agents are found by plugin_agent_files."""
+    out, here = list(MANAGED_AGENT_DIRS), os.path.abspath(cwd or os.getcwd())
+    while True:
+        out.append(os.path.join(here, '.claude', 'agents'))
+        parent = os.path.dirname(here)
+        if os.path.exists(os.path.join(here, '.git')) or parent == here or here == common.HOME:
+            break
+        here = parent
+    config_dir = os.environ.get('CLAUDE_CONFIG_DIR') or ''
+    if config_dir:
+        out.append(os.path.join(os.path.expanduser(config_dir), 'agents'))
+    out += [os.path.join(common.HOME, '.claude', 'agents'), os.path.join(common.CORE, 'claude', 'agents')]
+    return out
+
+
+def _md_files(folder, budget):
+    """[(path, [subfolder, ...])] for every .md file under folder, subfolders and linked folders included (each real
+    folder once). budget is a one-item list counting files read; past AGENT_SCAN_LIMIT the scan stops (_ScanLimit)."""
+    out, seen = [], set()
+    for root, dirs, files in os.walk(folder, followlinks=True):
+        real = os.path.realpath(root)
+        if real in seen:
+            dirs[:] = []
+            continue
+        seen.add(real)
+        dirs.sort()
+        rel = os.path.relpath(root, folder)
+        subs = [] if rel == '.' else rel.split(os.sep)
+        for name in sorted(files):
+            if name.lower().endswith('.md'):
+                budget[0] += 1
+                if budget[0] > AGENT_SCAN_LIMIT:
+                    raise _ScanLimit()
+                out.append((os.path.join(root, name), subs))
+    return out
+
+
+def plugin_roots():
+    """(plugin name, folder) for every installed Claude Code plugin: each installPath in installed_plugins.json and
+    every cache/<marketplace>/<plugin>/<version>/ folder, under CLAUDE_CODE_PLUGIN_CACHE_DIR, CLAUDE_CONFIG_DIR/plugins
+    and ~/.claude/plugins. The name is the one in the plugin's .claude-plugin/plugin.json, else its folder's."""
+    bases = []
+    for base in (os.environ.get('CLAUDE_CODE_PLUGIN_CACHE_DIR') or '',
+                 os.path.join(os.path.expanduser(os.environ.get('CLAUDE_CONFIG_DIR') or ''), 'plugins')
+                 if os.environ.get('CLAUDE_CONFIG_DIR') else '',
+                 os.path.join(common.HOME, '.claude', 'plugins')):
+        if base and os.path.expanduser(base) not in bases:
+            bases.append(os.path.expanduser(base))
+    found = []
+
+    def install_paths(value, depth=0):
+        if depth > 6:
+            return
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key == 'installPath' and isinstance(item, str):
+                    found.append((None, os.path.expanduser(item)))
+                else:
+                    install_paths(item, depth + 1)
+        elif isinstance(value, list):
+            for item in value:
+                install_paths(item, depth + 1)
+
+    for base in bases:
+        try:
+            with open(os.path.join(base, 'installed_plugins.json'), encoding='utf-8') as fh:
+                install_paths(json.load(fh))
+        except (OSError, ValueError):
+            pass
+        for version in sorted(glob.glob(os.path.join(glob.escape(os.path.join(base, 'cache')), '*', '*', '*'))):
+            if os.path.isdir(version):
+                found.append((os.path.basename(os.path.dirname(version)), version))
+    out, seen = [], set()
+    for folder_name, root in found:
+        real = os.path.realpath(root)
+        if real in seen or not os.path.isdir(root):
+            continue
+        seen.add(real)
+        manifest = _plugin_manifest(root)
+        name = str(manifest.get('name') or folder_name or os.path.basename(os.path.dirname(root))).strip()
+        out.append((name, root))
+    return out
+
+
+def _plugin_manifest(root):
+    try:
+        with open(os.path.join(root, '.claude-plugin', 'plugin.json'), encoding='utf-8') as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def plugin_agent_files(plugin, root, budget):
+    """[(scoped names, path)] for a plugin's agents: agents/ with its subfolders (plugin:sub:name) and the files its
+    plugin.json lists under "agents" (plugin:name). The name is the frontmatter name, else the file name; both
+    spellings count, so a definition is never missed over which one Claude Code uses."""
+    entries = [(path, subs) for path, subs in _md_files(os.path.join(root, 'agents'), budget)]
+    listed = _plugin_manifest(root).get('agents')
+    for rel in ([listed] if isinstance(listed, str) else listed if isinstance(listed, list) else []):
+        if not isinstance(rel, str):
+            continue
+        full = os.path.normpath(os.path.join(root, rel))
+        if os.path.isdir(full):
+            entries += _md_files(full, budget)
+        elif full.lower().endswith('.md'):
+            entries.append((full, []))
+    out = []
+    for path, subs in entries:
+        meta = agent_frontmatter(path)
+        stem = os.path.splitext(os.path.basename(path))[0]
+        names = set()
+        for leaf in {meta.get('name') or stem, stem}:
+            names.add(':'.join([plugin] + subs + [leaf]).lower())
+            names.add(':'.join([plugin, leaf]).lower())
+        out.append((names, path))
+    return out
+
+
+AGENT_FILE_LIMIT = 1 << 20  # bytes of a definition read for its frontmatter; a block that does not close by then asks
+UNREADABLE_MODEL = '\x00unreadable'  # the model of a definition whose frontmatter cannot be read: unknown, so it asks
+_YAML_KEY = re.compile(r'''^(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([^\s:#"'\[\]{}&*!|>%@`-][^:#]*?|-[^\s:#][^:#]*?))'''
+                       r'''\s*:(?:[ \t]+(.*))?$''')
+_YAML_PROPS = re.compile(r'^(?:(!\S*)|&(\S+))(?:[ \t]+|$)')
+_BLOCK_SCALAR = re.compile(r'^([|>])([1-9]?[+-]?|[+-]?[1-9]?)[ \t]*(?:#.*)?$')
+
+
+YAML_ESCAPES = {'0': '\0', 'a': '\a', 'b': '\b', 't': '\t', '\t': '\t', 'n': '\n', 'v': '\v', 'f': '\f', 'r': '\r',
+                'e': '\x1b', ' ': ' ', '"': '"', '/': '/', '\\': '\\', 'N': '\x85', '_': '\xa0', 'L': '\u2028',
+                'P': '\u2029'}
+
+
+def yaml_double(text):
+    """(value, rest) of the YAML double-quoted scalar text starts with (its opening quote included), as YAML reads
+    it: escapes decoded (\\x62, \\u0066, \\U00000066, \\t, ...), an escaped line break joined without a space, other line
+    breaks folded (one space, or a newline per blank line); None when it does not close or holds an escape YAML
+    refuses."""
+    out, i = [], 1
+    while i < len(text):
+        ch = text[i]
+        if ch == '"':
+            return ''.join(out), text[i + 1:]
+        if ch == '\\':
+            e = text[i + 1:i + 2]
+            if e == '\n':
+                i += 2
+                while i < len(text) and text[i] in ' \t':
+                    i += 1
+                continue
+            if e in ('x', 'u', 'U'):
+                size = {'x': 2, 'u': 4, 'U': 8}[e]
+                digits = text[i + 2:i + 2 + size]
+                if not re.fullmatch(r'[0-9a-fA-F]{%d}' % size, digits) or int(digits, 16) > 0x10ffff:
+                    return None
+                out.append(chr(int(digits, 16)))
+                i += 2 + size
+                continue
+            if e and e in YAML_ESCAPES:
+                out.append(YAML_ESCAPES[e])
+                i += 2
+                continue
+            return None
+        if ch == '\n':
+            while out and out[-1] in (' ', '\t'):
+                out.pop()
+            j, breaks = i + 1, 0
+            while j < len(text) and text[j] in ' \t\n':
+                breaks += text[j] == '\n'
+                j += 1
+            out.append('\n' * breaks or ' ')
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return None
+
+
+def _yaml_value(value, more, anchors):
+    """A YAML scalar as YAML reads it from the text after `key:` and the indented or blank lines below it: quotes,
+    a trailing # comment, a tag, an anchor or alias, | and > block scalars, plain and quoted values over several lines.
+    UNREADABLE_MODEL for a form it does not read (an alias of no anchor, an unclosed quote)."""
+    v, anchor = (value or '').strip(), None
+    while v:
+        m = _YAML_PROPS.match(v)
+        if not m:
+            break
+        anchor = m.group(2) or anchor
+        v = v[m.end():].strip()
+    lines = [line.strip() for line in more]
+    if v.startswith('*'):
+        out = anchors.get(v[1:].split()[0] if v[1:].split() else '', UNREADABLE_MODEL)
+    elif _BLOCK_SCALAR.match(v):
+        body = list(lines)
+        while body and not body[-1]:
+            body.pop()
+        out = (' '.join(x for x in body if x) if v[0] == '>' else '\n'.join(body)).strip()
+    elif v[:1] == '"':
+        got = yaml_double('\n'.join([v] + lines))
+        out = got[0] if got else UNREADABLE_MODEL
+    elif v[:1] == "'":
+        text = ' '.join([v] + [x for x in lines if x])
+        closing = re.match(r"^'((?:[^']|'')*)'", text)
+        out = closing.group(1).replace("''", "'") if closing else UNREADABLE_MODEL
+    else:
+        out = ' '.join(x for x in [re.split(r'[ \t]#', v, maxsplit=1)[0].strip()] + lines
+                       if x and not x.startswith('#')).strip()
+    if anchor:
+        anchors[anchor] = out
+    return out
+
+
+def agent_frontmatter(path):
+    """{key: value} from a subagent file's leading --- block, read the way a YAML parser reads it: a byte order mark,
+    CRLF line ends and blank lines before the block are allowed; keys may be quoted; values may be quoted, tagged
+    (!!str), anchored or an alias, | or > block scalars, or run over indented lines. 'models' lists every model line
+    (a repeated key included). When the block cannot be read (not UTF-8 text, no closing --- within AGENT_FILE_LIMIT,
+    a line that is not a key) the model is UNREADABLE_MODEL, which asks."""
+    try:
+        with open(path, 'rb') as fh:
+            raw = fh.read(AGENT_FILE_LIMIT + 1)
+    except OSError:
+        return {}
+    text = raw[:AGENT_FILE_LIMIT].decode('utf-8', errors='replace').lstrip('﻿')
+    lines = [line[:-1] if line.endswith('\r') else line for line in text.split('\n')]
+    start = 0
+    while start < len(lines) and not lines[start].strip():
+        start += 1
+    if start >= len(lines) or lines[start].strip() != '---':
+        return {'models': [UNREADABLE_MODEL]} if '\x00' in text[:4096] else {}
+    block, closed = [], False
+    for line in lines[start + 1:]:
+        if line.rstrip() in ('---', '...'):
+            closed = True
+            break
+        block.append(line)
+    meta, anchors, models, k = {}, {}, [], 0
+    unreadable = not closed or any('�' in line or '\x00' in line for line in block)
+    while k < len(block):
+        line = block[k]
+        k += 1
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        m = _YAML_KEY.match(line) if line[:1] not in (' ', '\t') else None
+        more = []
+        while k < len(block) and (not block[k].strip() or block[k][:1] in (' ', '\t')):
+            more.append(block[k])
+            k += 1
+        if not m:
+            unreadable = True  # a line that is not `key: value` at the top of the block
+            continue
+        if m.group(1) is not None:
+            decoded = yaml_double('"%s"' % m.group(1))
+            if decoded is None:
+                unreadable = True  # an escape YAML refuses: the key is unknown
+                continue
+            key = decoded[0]
+        elif m.group(2) is not None:
+            key = m.group(2).replace("''", "'")
+        else:
+            key = m.group(3) or ''
+        key = key.strip().lower()
+        meta[key] = _yaml_value(m.group(4), more, anchors)
+        if key == 'model':
+            models.append(meta[key])
+    if unreadable:
+        models.append(UNREADABLE_MODEL)
+    meta['models'] = models
+    return meta
+
+
+def definition_models(meta):
+    """Every model a parsed definition may select: each model line, UNREADABLE_MODEL when its block was unreadable,
+    '' when it names none (Claude Code's default)."""
+    models = [str(m).lower() for m in meta.get('models', [])]
+    return models or ['']
+
+
+def agent_definitions(kind, cwd):
+    """The model lines ('' for none) of every subagent definition that could be the one named kind: by its name:
+    field or its file name, in every folder Claude Code loads, subfolders included, and plugin agents for a
+    plugin:name; else the built-in agent of that name. None when nothing defines it (or the scan limit stops the
+    search): an unknown agent."""
+    kind = kind or 'general-purpose'  # Claude Code's default subagent, which a definition of that name replaces
+    models, budget = [], [0]
+    try:
+        if ':' in kind:
+            plugin = kind.split(':', 1)[0]
+            for name, root in plugin_roots():
+                if name.lower() != plugin:
+                    continue
+                for names, path in plugin_agent_files(name, root, budget):
+                    if kind in names:
+                        models += definition_models(agent_frontmatter(path))
+        else:
+            for folder in agent_dirs(cwd):
+                for path, subs in _md_files(folder, budget):
+                    meta = agent_frontmatter(path)
+                    names = {(meta.get('name') or '').lower(), os.path.splitext(os.path.basename(path))[0].lower()}
+                    if kind in names:
+                        models += definition_models(meta)
+    except _ScanLimit:
+        return None
+    if not models:  # a definition of the same name replaces the built-in agent (the kit's Explore.md does)
+        models = list(BUILTIN_AGENTS.get(kind, ()))
+    return models or None
+
+
+def agent_model(kind, cwd):
+    """The first model line among kind's definitions (see agent_definitions), or None when no definition is found."""
+    found = agent_definitions(kind, cwd)
+    return None if found is None else found[0]
+
+
+def main_model():
+    model = (os.environ.get('ANTHROPIC_MODEL') or '').strip().lower()
+    if model:
+        return model
+    settings = os.path.join(os.path.expanduser(os.environ.get('CLAUDE_CONFIG_DIR') or '') or
+                            os.path.join(common.HOME, '.claude'), 'settings.json')
+    try:
+        with open(settings, encoding='utf-8') as fh:
+            return str(json.load(fh).get('model') or '').strip().lower()
+    except (OSError, ValueError, AttributeError):
+        return ''
+
+
+def agent_models(tool_input, cwd):
+    """Every name the subagent's model may go by, or None when the named agent has no definition anywhere. The call's
+    own model wins; else each definition that could be the one (agent_definitions) counts with its model line, else
+    Claude Code's subagent default (CLAUDE_CODE_SUBAGENT_MODEL); inherit is the main session's model; an alias also
+    counts under the id its ANTHROPIC_DEFAULT_*_MODEL mapping names."""
+    model = str(tool_input.get('model') or '').strip().lower()
+    if model:
+        found = [model]
+    else:
+        found = agent_definitions(str(tool_input.get('subagent_type') or '').strip().lower(), cwd)
+        if found is None:
+            return None
+    names = []
+    for m in found:
+        if m == UNREADABLE_MODEL:
+            names.append(m)
+            continue
+        m = m or (os.environ.get('CLAUDE_CODE_SUBAGENT_MODEL') or '').strip().lower() or 'inherit'
+        names.append(main_model() if m == 'inherit' else m)
+    for name in list(names):
+        for alias, var in ALIAS_ENV.items():
+            if alias in name and (os.environ.get(var) or '').strip():
+                names.append(os.environ[var].strip().lower())
+    return [n for n in dict.fromkeys(names) if n]
+
+
+def check_agent(tool_input, cwd=None):
     """Ask the user before a subagent runs on a gated model (config gated_models), including the advisor agent while its
-    model is gated. Removing fable from gated_models lets the advisor run without the prompt. The only "ask" in the guard."""
-    kind = str(tool_input.get('subagent_type') or '').lower()
-    model = str(tool_input.get('model') or '').lower()
+    model is gated. The model is the one the subagent will run on: the call's model, else every definition that could
+    be the named agent (managed, project, user, plugin, kit or built-in, subfolders included), else Claude Code's
+    default and alias mapping. A named agent with no definition anywhere asks too: its model is unknown. Removing fable
+    from gated_models lets the advisor run without the prompt. The only "ask" in the guard."""
+    kind = str(tool_input.get('subagent_type') or '').strip().lower()
     gated = [g.lower() for g in _listed(common.config().get('gated_models'))]
-    hit = next((g for g in gated if g in model), None)
+    if not gated:
+        return None
+    models = agent_models(tool_input, cwd)
+    if models is None:
+        return 'ask', MSG['agent_unknown'] % kind
+    if UNREADABLE_MODEL in models:
+        return 'ask', MSG['agent_unreadable'] % (kind or 'general-purpose')
+    hit = next((g for g in gated if any(g in m for m in models)), None)
     if hit is None and kind in ('advisor', 'fable-advisor'):
         hit = next((g for g in gated if g in ADVISOR_MODEL), None)
     return ('ask', MSG['gated'] % hit) if hit else None
@@ -3921,7 +5692,10 @@ def recoverable_files(targets):
 
 
 def sed_arguments(args):
-    """Separate scripts, script-file operands and input files without interpreting script text as options."""
+    """Separate scripts, script-file operands and input files without interpreting script text as options. GNU sed
+    reads its options wherever they stand (getopt permutes them, measured on sed 4.9): the first operand is the script
+    only when no -e, --expression, -f or --file is given anywhere on the line, otherwise every operand is an input
+    file, an operand before -e included."""
     scripts, script_files, files, inplace, literal, k = [], [], [], False, False, 0
     while k < len(args):
         a = args[k]
@@ -3929,6 +5703,8 @@ def sed_arguments(args):
             literal = True
         elif not literal and a.startswith('--'):
             flag, eq, value = a.partition('=')
+            flag = next((n for n in ('--expression', '--file', '--in-place') if flag == n or (
+                len(flag) >= (3 if n != '--file' else 4) and n.startswith(flag))), flag)  # GNU sed takes any prefix
             if flag in ('--expression', '--file'):
                 index = k if eq else k + 1
                 value = value if eq else (args[index] if index < len(args) else '')
@@ -3956,11 +5732,11 @@ def sed_arguments(args):
                     if n == len(a) - 1 and k + 1 < len(args) and args[k + 1] == '':
                         k += 1  # BSD sed's empty backup suffix
                     break  # the rest is the backup suffix, never more flags
-        elif not scripts and not script_files:
-            scripts.append(a)
         else:
             files.append(k)
         k += 1
+    if not scripts and not script_files and files:
+        scripts.append(args[files.pop(0)])
     return scripts, script_files, inplace, files
 
 
@@ -4186,6 +5962,7 @@ def execution_tokens(norm):
                    if marker in scripts}
         associated.update(matches)
         token.substitution_scripts = tuple(body for body, _ in matches.values())
+        token.substitution_map = {marker: body for marker, (body, process) in matches.items() if not process}
         token.process_substitution = any(process for _, process in matches.values())
     if associated != set(scripts):
         raise TooDeep()  # malformed scope must not discard an extracted script instead of checking it
@@ -4206,14 +5983,20 @@ def command_substitutions(cmd):
 
 def main_body():
     try:
-        data = json.load(sys.stdin)
+        data = common.read_hook_input(common.MAX_GUARD_INPUT)  # bounded before parsing
+    except common.InputTooLarge:
+        print(common.deny_json(common.TOO_LARGE_INPUT % (common.MAX_GUARD_INPUT // 2 ** 20)))
+        return
     except Exception:
+        print(common.deny_json(common.MALFORMED_INPUT))  # a guarded call that cannot be read is not let through
         return
     try:
         tool = data.get('tool_name') or ''
         tool_input = data.get('tool_input') or {}
         result = None
-        if tool == 'Bash':
+        if common.config_error() and (tool in ('Bash', 'Agent', 'Task') or SQL_MCP.match(tool)):
+            result = 'deny', common.config_error()  # fail closed: the protected folders and models are unknown
+        elif tool == 'Bash':
             STATE['cwd'] = str(data.get('cwd') or os.getcwd())
             command = str(tool_input.get('command') or '')
             result = check_script(command)
@@ -4228,7 +6011,7 @@ def main_body():
                                                     + new}}))
                     return
         elif tool in ('Agent', 'Task'):
-            result = check_agent(tool_input)
+            result = check_agent(tool_input, str(data.get('cwd') or os.getcwd()))
         elif SQL_MCP.match(tool):
             result = check_sql_tool(tool_input)
         if result:

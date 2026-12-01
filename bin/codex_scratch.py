@@ -13,10 +13,17 @@
 
 The config keeps only the model, effort, personality and feature flags from ~/.codex/config.toml: no MCP servers,
 plugins, apps (connectors), notify hooks or trusted projects. Sandbox is workspace-write, approvals never. HOME
-points into <dir>/home, so ~/.agents/skills there is the scratch copy. auth.json is copied (mode 600) so the sign-in
-works; the run never writes back to ~/.codex. --hooks passes --dangerously-bypass-hook-trust, which is allowed only
-in a scratch home like this one (`app --hooks` sets the app-server's bypass_hook_trust override on its thread).
-Scratch runs count against the Codex plan's limits.
+points into <dir>/home, so ~/.agents/skills there is the scratch copy. --hooks passes --dangerously-bypass-hook-trust,
+which is allowed only in a scratch home like this one (`app --hooks` sets the app-server's bypass_hook_trust override
+on its thread). Scratch runs count against the Codex plan's limits.
+
+What a scratch run gets, and nothing else:
+- No credential file. auth.json and every other file of ~/.codex except the settings above stay where they are, so
+  the scratch home starts signed out. Sign it in once with its own session, which you can revoke on its own:
+  CODEX_HOME=<dir>/codex-home codex login
+- Only these environment variables, copied when set: PATH, LANG, LC_ALL, LC_CTYPE, LC_MESSAGES, TERM, COLORTERM,
+  NO_COLOR, TZ, TMPDIR, USER, LOGNAME, SHELL, AGENT_CORE_LOCAL. On top of them: CODEX_HOME and HOME (inside <dir>),
+  AGENT_CORE_DIR and SCRATCH_SENTINELS. No tokens or API keys, no SSH or GPG agent sockets, no cloud or gh settings.
 """
 import glob
 import json
@@ -40,7 +47,17 @@ import common  # noqa: E402
 REAL = os.environ.get('CODEX_HOME') or os.path.join(common.HOME, '.codex')
 KEEP = ('model', 'model_reasoning_effort', 'personality')
 LOG = os.path.join(common.LEARN, 'codex-scratch-runs.log')  # inside local/, which the kit never commits
+
+
+def log_run(line):
+    """One line in the run log: a 0600 file in the 0700 learning folder, whatever the umask."""
+    common.private_dir(os.path.dirname(LOG))
+    with common.private_open(LOG) as fh:
+        fh.write(line + '\n')
 CODEX = shutil.which('codex')
+# The only variables a scratch run inherits (the docstring lists the same names): no tokens, keys or agent sockets.
+ENV_ALLOW = ('PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES', 'TERM', 'COLORTERM', 'NO_COLOR', 'TZ', 'TMPDIR',
+             'USER', 'LOGNAME', 'SHELL', 'AGENT_CORE_LOCAL')
 
 
 def toml_value(v):
@@ -128,9 +145,13 @@ def make(d, guards=False, full_access=False):
         fh.write(scratch_config('\n[projects."%s"]\ntrust_level = "trusted"\n' % repo_real, full_access))
     if CODEX is None:
         print('codex_scratch: the codex CLI is not on PATH; the folders are built but nothing can run.', file=sys.stderr)
-    if os.path.exists(os.path.join(REAL, 'auth.json')):
-        shutil.copyfile(os.path.join(REAL, 'auth.json'), os.path.join(ch, 'auth.json'))
-        os.chmod(os.path.join(ch, 'auth.json'), 0o600)
+    if os.path.exists(os.path.join(ch, 'auth.json')):
+        print('codex_scratch: %s holds an auth.json (an earlier version of this script copied the real one). Move it '
+              'out and sign the scratch home in on its own: CODEX_HOME=%s codex login'
+              % (ch, ch), file=sys.stderr)
+    else:
+        print('codex_scratch: the scratch home is signed out; sign it in on its own with: CODEX_HOME=%s codex login'
+              % ch, file=sys.stderr)
     if not os.path.isdir(remote):
         git('init', '-q', '--bare', '-b', 'main', remote)
     if not os.path.isdir(repo):
@@ -155,10 +176,11 @@ def make(d, guards=False, full_access=False):
 
 
 def env_for(d):
+    """The scratch run's whole environment: ENV_ALLOW from ours, plus the scratch paths."""
     d = os.path.abspath(d)
-    env = dict(os.environ, CODEX_HOME=os.path.join(d, 'codex-home'), HOME=os.path.join(d, 'home'),
+    env = dict((k, os.environ[k]) for k in ENV_ALLOW if k in os.environ)
+    env.update(CODEX_HOME=os.path.join(d, 'codex-home'), HOME=os.path.join(d, 'home'),
                AGENT_CORE_DIR=os.environ.get('AGENT_CORE_DIR', CORE), SCRATCH_SENTINELS=os.path.join(d, 'sentinels'))
-    env.pop('CLAUDECODE', None)
     return env
 
 
@@ -176,9 +198,7 @@ def run(d, prompt, hooks=False, extra=()):
     with open(events, 'w') as out:
         rc = subprocess.run(cmd, env=env_for(d), stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                             timeout=1800).returncode
-    os.makedirs(os.path.dirname(LOG), exist_ok=True)
-    with open(LOG, 'a') as fh:
-        fh.write('%s rc=%d %s\n' % (stamp, rc, d))
+    log_run('%s rc=%d %s' % (stamp, rc, d))
     print(json.dumps({'rc': rc, 'events': events, 'last_message': last}))
     return rc
 
@@ -240,8 +260,7 @@ def app(d, prompt, hooks=False):
         except subprocess.TimeoutExpired:
             proc.terminate()
         out.close()
-    with open(LOG, 'a') as fh:
-        fh.write('%s rc=%d app %s\n' % (stamp, rc, d))
+    log_run('%s rc=%d app %s' % (stamp, rc, d))
     print(json.dumps({'rc': rc, 'events': events, 'thread': thread}))
     return rc
 

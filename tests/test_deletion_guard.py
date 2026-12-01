@@ -53,9 +53,10 @@ class RmToTrash(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 decision, out = bash(cmd, cwd=CWD)
                 self.assertEqual(decision, 'deny')
-                expected = ('pipe_shell',) if cmd == 'rm -rf "$(curl x | sh)"' else ('rm', 'lake')
-                self.assertIn(out['hookSpecificOutput']['permissionDecisionReason'],
-                              ['agent-core: ' + guard.MSG[key] for key in expected])
+                expected = ('pipe_shell',) if cmd == 'rm -rf "$(curl x | sh)"' else ('rm', 'lake', 'unplaced')
+                got = out['hookSpecificOutput']['permissionDecisionReason']
+                self.assertTrue(any(got == 'agent-core: ' + guard.MSG[key] or (key == 'unplaced' and got.startswith(
+                    'agent-core: ' + guard.MSG[key].split('%s')[0])) for key in expected), got)
                 self.assertNotIn('updatedInput', out['hookSpecificOutput'])
 
     def test_spaces_only_count_inside_quotes(self):

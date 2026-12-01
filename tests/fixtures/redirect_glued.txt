@@ -1,0 +1,36 @@
+# A redirection written directly behind a control operator, with no space between them (review
+# AGENT-CORE-KIT-FIX-REVIEW-6, its MEDIUM; ops D-2537). One row per line as <kind>|<text>; \n in a row is a line break.
+#   form    the command goes in at %s; it must be judged exactly as it is without the redirection
+#   nested  the same, as the script of bash -c
+#   write   a glued write redirection into the protected folder: denied as a protected write
+#   allow   the same characters quoted, or a glued redirection that writes nowhere protected, the quoting of the
+#           other words kept: not denied
+form|true&&>/dev/null %s
+form|true;>/dev/null %s
+form|(>/dev/null %s)
+form|echo x |>/dev/null %s
+form|true &&</dev/null %s
+form|false ||>/dev/null %s
+form|true ;> /dev/null %s
+form|(</dev/null %s)
+form|true&&>>/dev/null %s
+form|echo x |&>/dev/null %s
+form|true;<<<x %s
+form|true;<<'EOF' %s\nx\nEOF
+nested|true;>/dev/null %s
+write|echo hi;>lake-data/x
+write|true;>lake-data/x echo hi
+write|true&&>lake-data/x echo hi
+write|(>lake-data/x echo hi)
+write|echo hi |>lake-data/x cat
+write|true;>>lake-data/x echo hi
+write|(echo hi)>lake-data/x
+allow|grep -n '|>' lake-data/notes.md
+allow|grep -c "&&>" lake-data/notes.md
+allow|echo ';>' x
+allow|true;>out.log echo hi
+allow|(</dev/null git status)
+allow|git log -1 |>/dev/null cat
+allow|true;>out.log echo '&&' rm -rf src
+allow|true;>out.log echo 'if' x
+allow|(>out.log echo '|' git reset --hard)

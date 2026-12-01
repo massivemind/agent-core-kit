@@ -586,9 +586,13 @@ class InstallState(Sandbox):
         self.assertIn('!! install-state.json', status)
         write(ignore, 'backups/\nlearning/inbox/')  # a local/ from an earlier kit: no entry, no final newline
         self.ok('--sync')
-        self.assertEqual(read(ignore).splitlines(), ['backups/', 'learning/inbox/', 'install-state.json'])
+        # changed with audit item 9: every missing sensitive path is appended after the user's lines, not only this one
+        lines = read(ignore).splitlines()
+        self.assertEqual(lines[:2], ['backups/', 'learning/inbox/'])
+        self.assertEqual(lines.count('install-state.json'), 1)
+        self.assertEqual(lines.count('backups/'), 1)
         self.ok('--sync')
-        self.assertEqual(read(ignore).count('install-state.json'), 1)
+        self.assertEqual(read(ignore).splitlines(), lines)
 
     def test_a_state_file_left_by_an_older_kit_is_moved_into_local_on_sync(self):
         self.ok()

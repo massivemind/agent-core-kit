@@ -6,7 +6,11 @@
   learn.py bundle [--max N]  write a review bundle for the curator; prints its path and the proposals path
   learn.py close <review dir> mark that bundle's signals reviewed when the curator proposed nothing
   learn.py prune-bundle      write a prune bundle: rules due for review, budgets, large auto-memory files
+  learn.py purge             drop captured signals and review bundles older than config learning.retention_days
   learn.py status            counts and dates
+
+Privacy: every record is redacted (tokens, keys, credential assignments) before it is stored, bundles redact again,
+learning files are 0600 in 0700 folders, and records past learning.retention_days (default 90) are purged.
 
 Learning targets are the user's own files in local/: the rulebook (AGENTS.md) and the optional personal adapters
 (claude.md, codex.md). The shipped adapters/ are kit code and are never targets.
@@ -138,8 +142,9 @@ class Miner:
             score, signals = score + 2, signals + ['after-interrupt']
         if score < 2:
             return
-        rec = {'kind': 'mined', 'tool': tool, 'score': score, 'signals': signals, 'text': text[:800],
-               'context': context[-600:], 'cwd': cwd, 'session': session, 'ts': ts}
+        rec = common.redact_record({'kind': 'mined', 'tool': tool, 'score': score, 'signals': signals,
+                                    'text': text[:800], 'context': context[-600:], 'cwd': cwd, 'session': session,
+                                    'ts': ts})
         rec['id'] = common.make_id(rec)
         if rec['id'] in self.known:
             return
@@ -218,7 +223,16 @@ def mine_codex(path, lines, miner):
             after_interrupt = None
 
 
+def cmd_purge(args):
+    records, folders = common.purge_expired()
+    days = common.retention_days()
+    print('purged %d record(s) and %d review folder(s) older than %s' % (
+        records, folders, '%d days' % days if days else 'nothing (learning.retention_days is 0: kept forever)'))
+    return 0
+
+
 def cmd_mine(args):
+    common.purge_expired()
     st = common.load_state()
     offsets = st.get('mine_offsets') or {}
     cutoff = time.time() - args.days * 86400
@@ -255,6 +269,7 @@ def unreviewed():
 
 
 def cmd_bundle(args):
+    common.purge_expired()
     recs = unreviewed()
     if not recs:
         print('nothing to review')
@@ -263,8 +278,8 @@ def cmd_bundle(args):
     total, recs = len(recs), recs[:args.max]
     date = time.strftime('%Y-%m-%d')
     rdir = os.path.join(REVIEW, date)
-    os.makedirs(rdir, exist_ok=True)
-    os.makedirs(PROPOSALS, exist_ok=True)
+    for d in (common.LEARN, REVIEW, rdir, PROPOSALS):
+        common.private_dir(d)
     bundle, proposals = os.path.join(rdir, 'bundle.md'), os.path.join(PROPOSALS, date + '.md')
     roots = set()
     for r in recs:
@@ -298,15 +313,16 @@ def cmd_bundle(args):
         lines.append('### %d. %s | %s | %s | %s | score %s | %s' % (
             n, str(r.get('ts') or '')[:16], r.get('tool') or 'claude', r.get('kind'), where, r.get('score'),
             ', '.join(r.get('signals') or [])))
+        r = common.redact_record(r)  # records stored before redaction existed are redacted here
         if r.get('context'):
             lines.append('Assistant just before: ' + one_line(r['context'], 500))
         if r.get('reason'):
             lines.append('Denial reason: ' + one_line(r['reason'], 300))
         lines.append('Captured: ' + one_line(r.get('text') or '', 800))
         lines.append('')
-    with open(bundle, 'w', encoding='utf-8') as fh:
+    with common.private_open(bundle, 'w') as fh:
         fh.write('\n'.join(lines) + '\n')
-    with open(os.path.join(rdir, 'ids.json'), 'w', encoding='utf-8') as fh:
+    with common.private_open(os.path.join(rdir, 'ids.json'), 'w') as fh:
         json.dump([r['id'] for r in recs], fh)
     print('bundle: %s' % bundle)
     print('proposals: %s' % proposals)
@@ -341,8 +357,8 @@ def cmd_prune_bundle(args):
     today = time.strftime('%Y-%m-%d')
     due = [r for r in ledger_rows() if r['status'].startswith('applied') and r['review_by'] and r['review_by'] <= today]
     rdir = os.path.join(REVIEW, today + '-prune')
-    os.makedirs(rdir, exist_ok=True)
-    os.makedirs(PROPOSALS, exist_ok=True)
+    for d in (common.LEARN, REVIEW, rdir, PROPOSALS):
+        common.private_dir(d)
     bundle, proposals = os.path.join(rdir, 'prune.md'), os.path.join(PROPOSALS, today + '-prune.md')
     lines = ['# Prune bundle %s' % today, '', 'Propose keep or remove only. Write proposals to: %s' % proposals, '',
              '## Rules past their review date']
@@ -354,7 +370,7 @@ def cmd_prune_bundle(args):
     lines += ['- %s: %d lines' % (p, n) for p, n in memory_files() if n > 150] or ['- none']
     lines += ['', 'Also read the whole rulebook and the personal adapters. Flag rules that are contradicted, '
               'duplicated, or no longer needed with current models.']
-    with open(bundle, 'w', encoding='utf-8') as fh:
+    with common.private_open(bundle, 'w') as fh:
         fh.write('\n'.join(lines) + '\n')
     print('bundle: %s' % bundle)
     print('proposals: %s' % proposals)
@@ -415,10 +431,11 @@ def main():
     sub.add_parser('bundle').add_argument('--max', type=int, default=150)
     sub.add_parser('close').add_argument('review_dir')
     sub.add_parser('prune-bundle')
+    sub.add_parser('purge')
     sub.add_parser('status')
     args = ap.parse_args()
     handler = {'add': cmd_add, 'mine': cmd_mine, 'bundle': cmd_bundle, 'close': cmd_close,
-               'prune-bundle': cmd_prune_bundle, 'status': cmd_status}.get(args.cmd)
+               'prune-bundle': cmd_prune_bundle, 'purge': cmd_purge, 'status': cmd_status}.get(args.cmd)
     if not handler:
         ap.print_help()
         return 1

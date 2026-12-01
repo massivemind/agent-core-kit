@@ -1,0 +1,42 @@
+# The kit's own gate: the whole unittest suite on every pull request and every push to main, on the oldest and the
+# newest Python the kit supports; a push to a PR branch runs once, as the pull_request event. Read-only token, actions
+# pinned to full commit SHAs, every job time-boxed.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # The setup-python SHA below is the one recorded for v7.1.0; it is UNVERIFIED: written offline, with no second
+      # pin to compare it with. Check it against github.com/actions/setup-python/releases before relying on it.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: git identity for the suite's throwaway repos
+        run: |
+          git config --global user.name "agent-core-kit CI"
+          git config --global user.email "ci@example.invalid"
+          git config --global init.defaultBranch main
+      - name: unittest
+        timeout-minutes: 25
+        run: python -m unittest discover -s tests

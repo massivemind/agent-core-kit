@@ -55,17 +55,17 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ~/.claude/hooks/agent-core/guard.py || true",
+            "command": "python3 ~/.claude/hooks/agent-core/guard.py || { echo 'agent-core: the guard hook failed to run, so this call is denied. Fix the python3 it runs (its error is above), or remove the kit hooks: bash install.sh --uninstall in the agent-core-kit folder.' >&2; exit 2; }",
             "timeout": 30
           }
         ]
       },
       {
-        "matcher": "Edit|Write|MultiEdit",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ~/.claude/hooks/agent-core/budget.py || true",
+            "command": "python3 ~/.claude/hooks/agent-core/budget.py || { echo 'agent-core: the file-tool guard hook failed to run, so this call is denied. Fix the python3 it runs (its error is above), or remove the kit hooks: bash install.sh --uninstall in the agent-core-kit folder.' >&2; exit 2; }",
             "timeout": 10
           }
         ]
